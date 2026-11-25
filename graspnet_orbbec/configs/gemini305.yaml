@@ -1,0 +1,158 @@
+# Orbbec Gemini 305 默认配置（SDK v2.10+ AlignFilter 软件对齐到原始畸变 RGB）
+camera:
+  backend: gemini305     # gemini305 | dabai_dc1 | gemini336l | astra | auto | file
+  serial: CV2C861000R6   # 打开后核验实际序列号，避免混用另一台相机的参数
+  align_mode: SW         # 必须使用 SDK AlignFilter 软件 D2C（TargetDistortion=1.0）
+  target_distortion: true
+  color_width: 1280
+  color_height: 800
+  color_format: RGB
+  color_fps: 30
+  depth_width: 1280
+  depth_height: 800
+  depth_format: Y16
+  depth_fps: 30
+  laser: true            # 采集期间开启发射器；退出恢复之前的开关状态
+  min_depth_m: 0.07
+  max_depth_m: 1.50
+  timeout_ms: 2000
+  startup_timeout_ms: 10000
+  warmup_frames: 10
+  max_receive_delta_ms: 100  # 仅筛选主机接收差，stationary_unsynchronized 策略
+
+workspace:
+  z_min: 0.08            # 305 近距有效深度下限
+  z_max: 1.20            # 工作距上限；点云在此之外不进 GraspNet
+  use_table_plane: true
+  table_inlier_dist: 0.010
+  height_min_m: 0.006
+  height_max_m: 0.30
+  roi_margin_px: 40      # 1280x800 下避开 D2C 边缘空洞
+  plane_sample_n: 12000
+  plane_reuse_frames: 8
+
+graspnet:
+  checkpoint: weights/checkpoint-rs.tar
+  num_point: 20000
+  num_view: 300
+  collision_thresh: 0.01
+  voxel_size: 0.008
+  collision_max_points: 40000
+  display_voxel: 0.004
+  top_k: 50
+  seed: 42
+
+filter:
+  max_approach_angle_deg: 70
+  min_height_above_table_m: 0.008
+  max_height_above_table_m: 0.25
+  min_width_m: 0.01
+  max_width_m: 0.10
+  min_score: 0.05
+
+viz:
+  width: 1280
+  height: 720
+  gripper_count: 50
+  point_size: 2.0
+
+vlm:
+  base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  model: qwen3.6-flash-2026-04-16
+  timeout_s: 5.0
+  max_retries: 2
+  temperature: 0.0
+  max_tokens: 256
+  enable_thinking: false
+  jpeg_quality: 85
+  max_side: 1280
+  coord_space: norm1000
+  response_format: json_object
+  system_prompt: |
+    你是桌面目标检测器。只输出一个 JSON 对象，不要 markdown，不要解释，不要思考过程。
+    格式必须是：
+    {"found": true, "bbox_2d": [x1, y1, x2, y2]}
+    或
+    {"found": false, "bbox_2d": [0, 0, 0, 0]}
+    bbox_2d 为相对坐标，范围 0 到 1000，[x1,y1] 左上、[x2,y2] 右下。
+    目标不在图中时 found 必须为 false。禁止把颜色相近的小装饰、贴纸、屏幕内容或远处杂物当成目标。
+    只框用户指定的那一个目标本身的最小外接矩形，不要包含桌面、其它物体或大片背景。
+  user_prompt: "目标：{target}"
+
+locator:
+  min_depth_m: 0.07
+  max_depth_m: 1.50
+  min_valid_points: 50
+  bbox_shrink: 0.08
+  depth_band_m: 0.06
+  max_locate_ms: 50
+
+live:
+  vlm_timeout_s: 10
+  vlm_max_retries: 0
+  min_match_score: 0.08
+  max_match_dist_m: 0.20
+  pipeline_budget_s: 5.0
+
+wire:
+  min_sam_score: 0.5
+  checkpoint: weights/sam2/sam2.1_hiera_small.pt
+  model_config: configs/sam2.1/sam2.1_hiera_s.yaml
+  crop_margin_px: 24
+  max_mask_fraction: 0.65
+  inset_px: 12
+  grasp_policy:
+    offset_mm: 14
+  auto:
+    method: line_prompts
+    roi_xyxy: null
+    roi_reference_size_wh: null
+    seed_filter:
+      enabled: false
+      coordinate_space: original_rgb
+      search_regions: null
+      exclude_regions: []
+    seed_debug:
+      enabled: false
+      directory: output/wire_seeds
+    negative_prompts:
+      enabled: false
+      coordinate_space: original_rgb
+      trusted_regions: []
+      max_points: 2
+      min_distance_px: 12
+      max_distance_px: 80
+      wire_clearance_px: 6
+      max_contrast: 6
+      patch_radius_px: 2
+      max_patch_range: 8
+      spacing_px: 12
+    max_seeds: 64
+    seed_spacing_px: 40
+    min_contrast: 12
+    prompt_batch: 8
+    warmup_s: 0.8
+    points_per_side: 32
+    points_per_batch: 32
+    min_score: 0.5
+    stability_score: 0.8
+    max_area_fraction: 0.20
+    max_width_fraction: 0.02
+    min_length_fraction: 0.06
+    min_slenderness: 12
+    max_masks: 32
+    terminal_enabled: true
+    terminal_weights: ../best.pt
+    terminal_class_ids: [0]
+    terminal_label: 线材金属端子
+    terminal_confidence: 0.4
+    terminal_path_max_distance_px: 12
+    terminal_match:
+      max_gap_px: 6
+      endpoint_zone_px: 24
+      max_axis_angle_deg: 35
+      min_aspect_ratio: 1.5
+      min_score: 0.55
+      ambiguity_margin: 0.15
+    terminal_auto_boundary: false
+    terminal_use_seeds: false

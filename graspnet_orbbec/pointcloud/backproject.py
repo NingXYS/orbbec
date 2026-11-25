@@ -22,15 +22,33 @@ class OrganizedCloud:
         return self.xyz.reshape(-1, 3)[mask], self.rgb.reshape(-1, 3)[mask]
 
 
-def backproject(depth_m: np.ndarray, K: Intrinsics, organized: bool = True) -> np.ndarray:
+def backproject(
+    depth_m: np.ndarray,
+    K: Intrinsics,
+    organized: bool = True,
+    *,
+    use_distortion: bool = False,
+) -> np.ndarray:
     """针孔反投影。depth_m 单位米，与 GraspNet create_point_cloud_from_depth_image 一致。"""
     h, w = depth_m.shape
     if h != K.height or w != K.width:
         raise ValueError(f"深度图尺寸 {w}x{h} 与内参 {K.width}x{K.height} 不一致")
     xmap, ymap = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
     z = depth_m.astype(np.float32)
-    x = (xmap - np.float32(K.cx)) * z / np.float32(K.fx)
-    y = (ymap - np.float32(K.cy)) * z / np.float32(K.fy)
+    if use_distortion and K.distortion is not None and np.any(np.asarray(K.distortion, dtype=np.float64) != 0):
+        import cv2
+
+        uv = np.stack([xmap, ymap], axis=-1).reshape(-1, 1, 2).astype(np.float64)
+        rays = (
+            cv2.undistortPoints(uv, K.as_matrix(), np.asarray(K.distortion, dtype=np.float64))
+            .reshape(h, w, 2)
+            .astype(np.float32)
+        )
+        x = rays[:, :, 0] * z
+        y = rays[:, :, 1] * z
+    else:
+        x = (xmap - np.float32(K.cx)) * z / np.float32(K.fx)
+        y = (ymap - np.float32(K.cy)) * z / np.float32(K.fy)
     cloud = np.stack([x, y, z], axis=-1)
     if not organized:
         cloud = cloud.reshape(-1, 3)
@@ -40,7 +58,8 @@ def backproject(depth_m: np.ndarray, K: Intrinsics, organized: bool = True) -> n
 def frame_to_cloud(frame: RGBDFrame, min_depth: float = 0.05, max_depth: float = 2.0) -> OrganizedCloud:
     if not frame.aligned:
         raise ValueError("需要对齐到彩色相机坐标系的深度帧")
-    xyz = backproject(frame.depth_m, frame.color_intrinsics, organized=True)
+    use_distortion = bool(frame.extra.get("target_distortion"))
+    xyz = backproject(frame.depth_m, frame.color_intrinsics, organized=True, use_distortion=use_distortion)
     rgb = frame.color_rgb.astype(np.float32) / 255.0
     valid = (frame.depth_m > min_depth) & (frame.depth_m < max_depth) & np.isfinite(frame.depth_m)
     xyz = np.where(valid[:, :, None], xyz, 0.0).astype(np.float32)

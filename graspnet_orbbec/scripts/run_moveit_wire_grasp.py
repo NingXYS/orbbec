@@ -62,7 +62,7 @@ DEFAULT_JOINTS = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
 def parser():
     node = argparse.ArgumentParser(description=__doc__)
     node.add_argument('--recognition', type=Path, required=True)
-    node.add_argument('--binding', type=Path, default=ROOT/'configs/wire_handeye_037K.json',
+    node.add_argument('--binding', type=Path, default=ROOT/'configs/wire_handeye_00R6.json',
                       help='入口独立指定冻结标定，不从recognition选择')
     node.add_argument('--candidate-id')
     node.add_argument('--namespace', default='/piper_x')

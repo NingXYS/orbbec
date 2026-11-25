@@ -108,6 +108,7 @@ def locate_from_depth(
     bbox_shrink: float = 0.08,
     depth_band_m: float = 0.06,
     target: str = "",
+    use_distortion: bool = False,
 ) -> LocateResult:
     """用 bbox 内有效深度的中位数邻域估计 3D 质心。全程向量化。"""
     t0 = time.perf_counter()
@@ -149,14 +150,30 @@ def locate_from_depth(
     zz = roi[ys, xs].astype(np.float32)
     uu = (xs + x1).astype(np.float32)
     vv = (ys + y1).astype(np.float32)
-    xx = (uu - np.float32(K.cx)) * zz / np.float32(K.fx)
-    yy = (vv - np.float32(K.cy)) * zz / np.float32(K.fy)
+    has_dist = bool(use_distortion and K.distortion is not None and np.any(np.asarray(K.distortion, dtype=np.float64) != 0))
+    if has_dist:
+        dist = np.asarray(K.distortion, dtype=np.float64)
+        k_mat = K.as_matrix()
+        uv = np.column_stack([uu, vv]).astype(np.float64).reshape(-1, 1, 2)
+        rays = cv2.undistortPoints(uv, k_mat, dist).reshape(-1, 2).astype(np.float32)
+        xx = rays[:, 0] * zz
+        yy = rays[:, 1] * zz
+    else:
+        xx = (uu - np.float32(K.cx)) * zz / np.float32(K.fx)
+        yy = (vv - np.float32(K.cy)) * zz / np.float32(K.fy)
     # 各轴中位数：抗单点噪声，且不是 bbox 中心那一个像素
     xyz = np.array([np.median(xx), np.median(yy), np.median(zz)], dtype=np.float64)
     if not np.isfinite(xyz).all() or xyz[2] <= 1e-6:
         raise InsufficientDepthError(f"质心深度非法 z={xyz[2]} target={target or '-'}")
-    u_proj = int(round(float(K.fx) * float(xyz[0]) / float(xyz[2]) + float(K.cx)))
-    v_proj = int(round(float(K.fy) * float(xyz[1]) / float(xyz[2]) + float(K.cy)))
+    if has_dist:
+        proj = cv2.projectPoints(
+            xyz.reshape(1, 3), np.zeros(3), np.zeros(3), K.as_matrix(), np.asarray(K.distortion, dtype=np.float64)
+        )[0].ravel()
+        u_proj = int(round(float(proj[0])))
+        v_proj = int(round(float(proj[1])))
+    else:
+        u_proj = int(round(float(K.fx) * float(xyz[0]) / float(xyz[2]) + float(K.cx)))
+        v_proj = int(round(float(K.fy) * float(xyz[1]) / float(xyz[2]) + float(K.cy)))
     u_proj = max(0, min(w - 1, u_proj))
     v_proj = max(0, min(h - 1, v_proj))
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -194,7 +211,15 @@ def locate_target(
             f"RGB {frame.color_bgr.shape[:2][::-1]} 与 depth {frame.depth_m.shape[::-1]} 尺寸不同，需要对齐帧"
         )
     params = _locator_params(cfg)
-    return locate_from_depth(frame.depth_m, frame.color_intrinsics, bbox, target=target, **params)
+    use_distortion = bool(frame.extra.get("target_distortion"))
+    return locate_from_depth(
+        frame.depth_m,
+        frame.color_intrinsics,
+        bbox,
+        target=target,
+        use_distortion=use_distortion,
+        **params,
+    )
 
 
 def put_cjk(bgr: np.ndarray, text: str, org, color=(0, 255, 0), size: int = 20) -> None:

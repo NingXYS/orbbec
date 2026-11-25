@@ -80,35 +80,22 @@ bash scripts/run_wire_grasp.sh capture --out "$snapshot_dir"
 
 需要保存同一静止场景的5–10张独立原始RGB时，参见[可选多帧采集与manifest](STATIONARY_RGB_SEQUENCE.md)。默认单帧不变；多帧仅采集和验收，不融合识别结果或自动运动。
 
-## 4. 终端B：核实定位条件，SAM2识别并人工确认交界
+## 4. 终端B：SAM2识别并人工确认交界（Gemini 305 软件对齐深度）
 
-当前默认启用这次固定摆位的ROI：原始640×480图中的 `[40,160,555,218]`，保留右端端子和线身，避开桌孔、夹爪及左固定块。无需另加参数；已打开的GUI需按Q退出后重开，R不会重新加载配置。相机视角、摆位或分辨率变化后须重选范围，见[固定视角ROI说明](FIXED_VIEW_ROI_037K.md)。
-
-以下固定平面模式仅适用于：底座、桌面和相机安装与保存平面时一致；手眼绑定有效；夹指及夹持中心与工具配置一致。安装关系改变后停止复用，按[重新建立平面](REAL_GRASP_TROUBLESHOOTING.md#重新建立固定平面)处理；相机相对法兰改变还需重新核验手眼标定。
-
-线束移动后可继续使用有效的固定桌面平面，但**必须重新核实线材中心相对棋盘印刷面的高度及局部平行关系**，不能沿用历史44mm。以下确认参数表示操作者已核实这些条件，不能仅为消除报错添加。
+当前默认绑定 **Orbbec Gemini 305 (`CV2C861000R6`)**（`configs/wire_handeye_00R6.json`、`configs/gemini305.yaml`，手眼求解选用 `TSAI`）。采图时由 SDK `AlignFilter(TargetDistortion=1.0)` 将 1280×800 深度直接软件对齐到原始 Brown-Conrady 畸变彩色帧，并在识别后自动从对齐深度点云拟合局部支撑面法向与真实 3D 线身弧长，无需再摆棋盘格或手测线高：
 
 ```bash
-fixed_plane="configs/support_plane_piper_x_02.json"
-tool_file="configs/wire_tool_piper_x_135mm.json"
-base_z_offset_mm="$(python3 - "$fixed_plane" <<'PY'
-import json, sys
-print(float(json.load(open(sys.argv[1]))['base_z_offset_m']) * 1000)
-PY
-)"
-read -r -p "本次实测线材中心相对棋盘印刷面的高度(mm，只填数字): " wire_center_height_mm
+tool_file="configs/wire_tool_piper_x_135mm_00R6.json"
 
 bash scripts/run_wire_grasp.sh preview \
   --snapshot "$snapshot_dir" \
-  --center-height-mm "$wire_center_height_mm" \
-  --support-relation-confirmed \
   --same-installation-confirmed \
-  --base-z-offset-mm "$base_z_offset_mm" \
-  --fixed-plane "$fixed_plane" \
   --tool "$tool_file"
 ```
 
-先确认黄色中心线沿真实线身，没有把桌沿、夹爪或支架混入；必要时按 `R` 重跑同一张照片。用 **Shift+左键** 点击目标金属/绝缘交界，检查粉色交界、绿色夹持中心及基座坐标预览。默认沿线身后退14mm。端子模型仅为辅助证据，不代替人工确认；提示“待真实三维尺度”或路径歧义时不继续。
+先确认黄色中心线沿真实线身，没有把桌沿、夹爪或支架混入；必要时按 `R` 重跑同一张照片。用 **Shift+左键** 点击目标金属/绝缘交界，检查粉色交界、绿色夹持中心及基座坐标预览（提示“对齐深度3D预览”）。默认沿线身后退14mm。端子模型仅为辅助证据，不代替人工确认；提示“待真实三维尺度”、路径歧义或“线身有效对齐深度不足”时不继续。
+
+> 兼容旧设备：若需回退旧相机 `CC1N162037K` 固定平面流程，可显式追加 `--binding configs/wire_handeye_037K.json --tool configs/wire_tool_piper_x_135mm.json --fixed-plane configs/support_plane_piper_x_02.json --center-height-mm 实测值 --support-relation-confirmed --same-installation-confirmed --base-z-offset-mm -12`（`run_moveit_wire_grasp.sh` 同理加 `--binding configs/wire_handeye_037K.json`）。
 
 端子模型漏检时，只要线材实例与局部路径有效，仍可人工确认交界并继续定位、只规划。模型检出端子后也须完成相同检查；线材实例歧义、尺度缺失或来源校验失败时停止。
 

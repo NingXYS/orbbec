@@ -22,7 +22,7 @@ from common.config import load_config
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--binding', type=Path, default=ROOT/'configs/wire_handeye_037K.json')
+    p.add_argument('--binding', type=Path, default=ROOT/'configs/wire_handeye_00R6.json')
     p.add_argument('--config', help='现有视觉YAML配置')
     commands = p.add_subparsers(dest='command', required=True)
     commands.add_parser('audit', help='检查冻结标定指纹与系统CAN状态，不访问硬件')
@@ -150,7 +150,12 @@ def main():
                               installation_confirmed=args.same_installation_confirmed, tool_file=args.tool,
                               base_z_offset_m=args.base_z_offset_mm/1000,
                               fixed_plane_file=args.fixed_plane)
-    cfg = load_config(args.config)
+    cfg_path = args.config
+    if cfg_path is None and isinstance(getattr(bundle, 'settings', None), dict):
+        rel_cfg = bundle.settings.get('config_file')
+        if rel_cfg:
+            cfg_path = str(ROOT / rel_cfg)
+    cfg = load_config(cfg_path)
     cfg['camera']['serial'] = bundle.camera['serial']
     if args.roi is not None:
         cfg['wire']['auto']['roi_xyxy'] = args.roi

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "handeye_root": "../../PIPER X/hand-eye-calibration",
+  "calibration_report": "reports/gemini305_00R6_20261123_calibration_01",
+  "rgbd_parameter_file": "configs/gemini305_00R6_rgbd.parameters.json",
+  "camera_serial": "CV2C861000R6",
+  "method": "TSAI",
+  "method_selection_basis": "26训练/8验证全部88角点方向一致；TSAI验证平移RMS 6.195mm（最大10.804mm）最优，与PARK仅差0.26mm",
+  "localization_mode": "sdk_sw_aligned_depth",
+  "config_file": "configs/gemini305.yaml",
+  "channel": "can0",
+  "firmware_report": "reports/robot-firmware-live-decoded.json",
+  "sha256": {
+    "result": "23c4a0df229a00b73ec64862c426a0cbec90078713a5d9b7ee46985e925bce68",
+    "camera": "192e723c51fb45938e412ea8df9f3ea34096a59257e02716e485293df0f07597",
+    "session": "255f5b859218e99d35813ae6e50c451abb6db1a723f26de3b32a413a5c16f6cf",
+    "rgbd_parameters": "d25746bd26a8fc70f63793df37a17befb9fc6064f376818f8e5d1128c06866ae"
+  }
+}

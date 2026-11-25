@@ -651,7 +651,11 @@ def load_rgbd_dir(data_dir: str | Path) -> RGBDFrame:
         timestamp_ns=saved.get("timestamp_ns", 0),
         depth_scale=1000.0 / float(factor),
         backend="file",
-        extra={"path": str(data_dir), "factor_depth": factor},
+        extra={
+            "path": str(data_dir),
+            "factor_depth": factor,
+            "target_distortion": bool(saved.get("target_distortion", False)),
+        },
     )
 
 
@@ -662,13 +666,14 @@ def save_rgbd_dir(frame: RGBDFrame, out_dir: str | Path) -> Path:
     meta = {
         "color_intrinsics": frame.color_intrinsics.to_dict(),
         "depth_intrinsics": frame.depth_intrinsics.to_dict(),
-        "factor_depth": frame.extra.get("factor_depth", 1000.0) if frame.backend == "file" else 1000.0,
+        "factor_depth": float(frame.extra.get("factor_depth", 1000.0)),
         "aligned": frame.aligned,
+        "target_distortion": bool(frame.extra.get("target_distortion", False)),
         "backend": frame.backend,
         "timestamp_ns": frame.timestamp_ns,
         "device": frame.extra.get("device", {}),
     }
-    if frame.backend == "dabai_dc1":
+    if frame.backend in ("dabai_dc1", "gemini305"):
         meta["capture_metadata"] = frame.extra
         meta["source_depth_scale_mm"] = frame.depth_scale
     if frame.depth_to_color is not None:
@@ -688,8 +693,8 @@ def save_rgbd_dir(frame: RGBDFrame, out_dir: str | Path) -> Path:
 def open_camera(cfg: Optional[Config] = None, data_dir: Optional[str | Path] = None):
     """按 camera.backend 打开相机或离线目录。
 
-    backend: auto | dabai_dc1 | gemini336l | astra | pyorbbec | file
-    auto 按 USB PID 选择（336L / Gemini 330 优先）。切换型号时也需匹配流配置。
+    backend: auto | gemini305 | dabai_dc1 | gemini336l | astra | pyorbbec | file
+    auto 按 USB PID 选择（Gemini 305 / 336L 优先）。切换型号时也需匹配流配置。
     """
     cfg = cfg or load_config()
     backend = str(cfg.get_path("camera.backend", "auto")).lower()
@@ -702,6 +707,10 @@ def open_camera(cfg: Optional[Config] = None, data_dir: Optional[str | Path] = N
 
         backend = detect_capture_backend()
         LOGGER.info("camera.backend=auto，检测到 %s", backend)
+    if backend in ("gemini305", "orbbec_gemini305"):
+        from capture.gemini305 import Gemini305Camera
+
+        return Gemini305Camera(cfg)
     if backend in ("gemini336l", "gemini", "gemini330", "gemini336"):
         from capture.gemini336l import Gemini336LCamera
 
@@ -712,4 +721,4 @@ def open_camera(cfg: Optional[Config] = None, data_dir: Optional[str | Path] = N
         return DaBaiDC1Camera(cfg)
     if backend in ("astra", "pyorbbec", "astra_pro_plus"):
         return AstraCamera(cfg)
-    raise ValueError(f"未知 camera.backend={backend}，可选 auto|dabai_dc1|gemini336l|astra|file")
+    raise ValueError(f"未知 camera.backend={backend}，可选 auto|gemini305|dabai_dc1|gemini336l|astra|file")

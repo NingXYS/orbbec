@@ -8,10 +8,35 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from arm.wire_geometry import (board_plane, flange_transform, grasp_transforms,
-                               pixels_on_plane, rigid_transform)
+from arm.wire_geometry import (board_plane, extract_wire_depth_path,
+                               fit_depth_support_plane, flange_transform,
+                               grasp_transforms, pixels_on_plane, rigid_transform)
 from common.paths import ROOT
 from segmentation.grasp_policy import apply_grasp_policy
+
+
+def candidates_focus_xyxy(candidates, boundary_ids):
+    """按已确认交界候选（回退到全体候选）确定局部平面拟合外接框。"""
+    pts_list = [
+        np.asarray(c['inward_path_xy'], float)
+        for c in candidates
+        if c.get('id') in boundary_ids and len(c.get('inward_path_xy', [])) >= 2
+    ]
+    if not pts_list:
+        pts_list = [
+            np.asarray(c['inward_path_xy'], float)
+            for c in candidates
+            if len(c.get('inward_path_xy', [])) >= 2
+        ]
+    if not pts_list:
+        return None
+    all_pts = np.vstack(pts_list)
+    return [
+        float(all_pts[:, 0].min()),
+        float(all_pts[:, 1].min()),
+        float(all_pts[:, 0].max()),
+        float(all_pts[:, 1].max()),
+    ]
 
 
 def read_json(path):
@@ -136,6 +161,28 @@ class HandeyeBundle:
         self.size = (rgb['width'], rgb['height'])
         if rgb['image_mode'] != 'raw_distorted' or rgb['model'] != 'brown_conrady':
             raise ValueError('仅支持原始Brown畸变RGB，不接受D2C内参替换')
+        self.localization_mode = self.settings.get('localization_mode', 'board_plane')
+        if self.localization_mode not in ('board_plane', 'sdk_sw_aligned_depth'):
+            raise ValueError(f'不支持的定位模式：{self.localization_mode}')
+        self.rgbd_parameters = None
+        if self.localization_mode == 'sdk_sw_aligned_depth':
+            param_rel = self.settings.get('rgbd_parameter_file')
+            expected_sha = (self.settings.get('sha256') or {}).get('rgbd_parameters')
+            if not param_rel or not expected_sha:
+                raise ValueError('软件对齐深度模式需要绑定 rgbd_parameter_file 及 sha256')
+            rgbd_path = (self.root / param_rel).resolve(strict=True)
+            if sha256(rgbd_path) != expected_sha:
+                raise ValueError('冻结标定文件改变：rgbd_parameters，请重新审计绑定')
+            rgbd = read_json(rgbd_path)
+            rgbd_rgb = rgbd.get('rgb') or {}
+            if (rgbd.get('serial') != self.camera['serial']
+                    or rgbd.get('geometry_verified') is not True
+                    or rgbd.get('raw_depth_backprojection_approved') is not True
+                    or (rgbd_rgb.get('width'), rgbd_rgb.get('height')) != self.size
+                    or np.max(np.abs(np.asarray(rgbd_rgb.get('K'), float) - self.k)) > 1e-6
+                    or np.max(np.abs(np.asarray(rgbd_rgb.get('D'), float) - self.d)) > 1e-6):
+                raise ValueError('RGB-D深度几何参数未核实或与当前标定不一致')
+            self.rgbd_parameters = rgbd
 
     def check_camera(self, actual):
         if actual.get('serial') != self.camera['serial']:
@@ -151,14 +198,29 @@ class HandeyeBundle:
                 or actual.get('pipeline_rgb_intrinsics_match_stream') != 1
                 or processing.get('software_crop_resize_mirror_flip_undistort') != 'none'):
             raise ValueError('RGB裁剪/镜像/去畸变合同未经核实')
+        if getattr(self, 'localization_mode', 'board_plane') == 'sdk_sw_aligned_depth':
+            align_filter = processing.get('align_filter') or {}
+            depth = actual.get('depth') or {}
+            if (actual.get('depth_geometry') != 'sdk_sw_aligned_to_raw_distorted_rgb'
+                    or processing.get('align_mode') != 'sdk_v2_align_filter_sw_color_target_distortion'
+                    or align_filter.get('TargetDistortion') != 1.0):
+                raise ValueError('快照深度未按 SDK TargetDistortion=1.0 软件对齐到原始畸变RGB')
+            if (depth.get('width'), depth.get('height')) != self.size:
+                raise ValueError('对齐深度图分辨率与标定RGB不一致')
+            if (np.max(np.abs(np.asarray(depth.get('K'), float) - self.k)) > 1e-4
+                    or np.max(np.abs(np.asarray(depth.get('D'), float) - self.d)) > 1e-4):
+                raise ValueError('对齐深度内参/畸变与标定RGB不一致')
 
     def info(self):
         val = self.solution['validation']
+        mode = getattr(self, 'localization_mode', 'board_plane')
         return {'camera_serial': self.camera['serial'], 'method': self.method,
                 'T_flange_rgb': self.t_flange_rgb.tolist(),
                 'validation_rms_mm': val['translation_rms_m']*1000,
                 'validation_max_mm': val['translation_max_m']*1000,
-                'absolute_accuracy_verified': False, 'depth_positioning_enabled': False,
+                'absolute_accuracy_verified': False,
+                'depth_positioning_enabled': mode == 'sdk_sw_aligned_depth',
+                'localization_mode': mode,
                 'motion_commands_enabled': False, 'sha256': self.settings['sha256']}
 
 
@@ -198,7 +260,27 @@ class WireHandeyeBridge:
         self.source_tool = file_contract(tool_file)
         self.source_plane = file_contract(fixed_plane_file)
         self.plane_error = None
-        if fixed_plane_file is not None:
+        self.depth_m = None
+        if getattr(bundle, 'localization_mode', 'board_plane') == 'sdk_sw_aligned_depth':
+            depth_img = cv2.imread(str(self.snapshot/'capture/depth.png'), cv2.IMREAD_UNCHANGED)
+            frames_meta = read_json(self.snapshot/'capture/frames.json')
+            scale_mm = float(frames_meta['depth_scale_mm_per_unit'])
+            if (depth_img is None or depth_img.dtype != np.uint16
+                    or depth_img.shape[::-1] != bundle.size
+                    or not np.isfinite(scale_mm) or scale_mm <= 0):
+                raise ValueError('快照缺少匹配的16位对齐深度图或有效深度比例')
+            self.depth_m = depth_img.astype(np.float64) * (scale_mm * 0.001)
+            if fixed_plane_file is not None:
+                self.plane = fixed_plane_in_camera(
+                    fixed_plane_file, bundle, self.t_base_flange,
+                    base_z_offset_m=self.base_z_offset_m,
+                )
+            else:
+                try:
+                    self.plane = fit_depth_support_plane(self.depth_m, bundle.k, bundle.d)
+                except ValueError as exc:
+                    self.plane, self.plane_error = None, str(exc)
+        elif fixed_plane_file is not None:
             self.plane = fixed_plane_in_camera(
                 fixed_plane_file, bundle, self.t_base_flange,
                 base_z_offset_m=self.base_z_offset_m,
@@ -212,6 +294,8 @@ class WireHandeyeBridge:
     def apply(self, result, cfg):
         if image_digest(result.image_bgr) != image_digest(self.image):
             raise ValueError('识别原图已改变，禁止跨快照使用手眼位姿')
+        if getattr(self.bundle, 'localization_mode', 'board_plane') == 'sdk_sw_aligned_depth':
+            return self._apply_aligned_depth(result, cfg)
         boundaries = {p['candidate_id']: p['boundary_input_xy'] for p in result.grasp_plans
                       if p.get('boundary_confirmed')}
         metrics = {}
@@ -274,6 +358,128 @@ class WireHandeyeBridge:
             capture_snapshot=str(self.snapshot), readiness_blockers=blockers,
             visual_readiness_by_candidate={p['candidate_id']: p['readiness_blockers'] for p in result.grasp_plans},
             interpretation='冻结快照的基座坐标预览；未检查碰撞/可达性，不能直接下发机器人')
+        from arm.source_validation import snapshot_provenance
+        result.grasp_policy['source_provenance'] = snapshot_provenance(self)
+        result.grasp_policy['data_origin'] = getattr(self, 'pair', {}).get('data_origin', 'unknown')
+        return result
+
+    def _apply_aligned_depth(self, result, cfg):
+        boundaries = {p['candidate_id']: p['boundary_input_xy'] for p in result.grasp_plans
+                      if p.get('boundary_confirmed')}
+        exclude_mask = np.asarray(result.mask, dtype=bool).copy()
+        for inst in result.instances:
+            exclude_mask |= np.asarray(inst.mask, dtype=bool)
+        focus_xyxy = candidates_focus_xyxy(result.candidates, set(boundaries))
+        if getattr(self, 'source_plane', None) is None:
+            try:
+                self.plane = fit_depth_support_plane(
+                    self.depth_m, self.bundle.k, self.bundle.d,
+                    exclude_mask=exclude_mask, focus_xyxy=focus_xyxy,
+                )
+                self.plane_error = None
+            except ValueError as exc:
+                self.plane, self.plane_error = None, str(exc)
+
+        offset_m = float(cfg.get_path('wire.grasp_policy.offset_mm', 14)) * 0.001
+        metrics, depth_records, depth_errors = {}, {}, {}
+        for candidate in result.candidates:
+            cid = candidate['id']
+            path = candidate.get('inward_path_xy', [])
+            if (self.plane is not None and len(path) >= 2 and cid in boundaries
+                    and not candidate.get('path_ambiguous')):
+                owners = [inst for inst in result.instances if inst.instance_id == candidate.get('instance_id')]
+                owner_mask = owners[0].mask if len(owners) == 1 else None
+                try:
+                    xyz_m, z_smooth, diag = extract_wire_depth_path(
+                        path, self.depth_m, self.bundle.k, self.bundle.d,
+                        owner_mask=owner_mask, plane=self.plane,
+                        boundary_xy=boundaries[cid], offset_m=offset_m,
+                    )
+                    metrics[cid] = {'xyz_m': xyz_m, 'plane_normal': self.plane['normal_camera']}
+                    depth_records[cid] = (z_smooth, diag)
+                except ValueError as exc:
+                    depth_errors[cid] = str(exc)
+
+        apply_grasp_policy(result, cfg, boundaries, metrics)
+        blockers = []
+        if self.plane is None:
+            blockers.append('depth_support_plane_unavailable')
+        if not self.installation_confirmed:
+            blockers.append('same_robot_and_camera_mount_unconfirmed')
+        tool_transform = None
+        if self.tool is None:
+            blockers.append('measured_grasp_center_and_tool_axes_required')
+        else:
+            nominal = self.tool.get('verification') == 'official_model_nominal_preview_only'
+            if ((self.tool.get('verified') is not True and not nominal) or not self.tool.get('evidence')
+                    or self.tool.get('frame_definition') != 'x_closing_y_cross_z_approach'
+                    or self.tool.get('camera_serial') != self.bundle.camera['serial']):
+                raise ValueError('工具文件需要实测依据、设备绑定及夹持坐标轴定义')
+            if nominal:
+                blockers.append('nominal_finger_tip_reference_not_verified_grasp_center')
+            tool_transform = rigid_transform(self.tool['T_flange_grasp'])
+
+        base_z_offset_m = getattr(self, 'base_z_offset_m', 0.0)
+        base_correction = np.eye(4)
+        base_correction[2, 3] = base_z_offset_m
+        t_base_rgb = base_correction @ self.t_base_flange @ self.bundle.t_flange_rgb
+        for plan in result.grasp_plans:
+            cid = plan['candidate_id']
+            cand_blockers = list(blockers)
+            if cid in depth_errors:
+                cand_blockers.append('wire_depth_insufficient')
+            plan['readiness_blockers'] = list(dict.fromkeys(plan.get('readiness_blockers', []) + cand_blockers))
+            if cid in depth_errors:
+                plan['depth_error'] = depth_errors[cid]
+            if plan['status'] != 'camera_frame_preview_ready':
+                continue
+            transformed = grasp_transforms(plan, t_base_rgb, tool_transform)
+            z_smooth, diag = depth_records[cid]
+            normal_cam = np.asarray(self.plane['normal_camera'], float)
+            origin_cam = np.asarray(self.plane['origin_camera_m'], float)
+            height_over_plane_m = float((np.asarray(plan['grasp_camera_m'], float) - origin_cam) @ normal_cam)
+            plan.update(
+                transformed,
+                status='base_frame_preview_ready',
+                metric_model='sdk_sw_aligned_depth_3d_centerline',
+                center_height_over_board_m=height_over_plane_m,
+                base_z_offset_m=base_z_offset_m,
+                surface_projection_only=False,
+                depth_positioning_verified=True,
+                readiness_blockers=plan['readiness_blockers'],
+                robot_pose_valid=False,
+                executable=False,
+            )
+            plan['verification_stages']['coordinate_calculation_succeeded'] = True
+            plan['coordinate_verification'] = {
+                'metric_mode': 'sdk_sw_aligned_depth',
+                'T_base_rgb': t_base_rgb.tolist(),
+                'K': self.bundle.k.tolist(),
+                'D': self.bundle.d.tolist(),
+                'path_depth_z_m': z_smooth.tolist(),
+                'focus_xyxy': focus_xyxy,
+                'depth_diagnostics': diag,
+                'T_flange_grasp': tool_transform.tolist() if tool_transform is not None else None,
+            }
+
+        first_height = next(
+            (p['center_height_over_board_m'] for p in result.grasp_plans if p.get('status') == 'base_frame_preview_ready'),
+            None,
+        )
+        result.grasp_policy.update(
+            metric_source='sdk_sw_aligned_depth_with_local_plane',
+            robot_pose_valid=False,
+            motion_commands_enabled=False,
+            handeye=self.bundle.info(),
+            support_plane=self.plane,
+            support_plane_error=self.plane_error,
+            base_z_offset_m=base_z_offset_m,
+            center_height_over_board_m=first_height,
+            capture_snapshot=str(self.snapshot),
+            readiness_blockers=blockers,
+            visual_readiness_by_candidate={p['candidate_id']: p['readiness_blockers'] for p in result.grasp_plans},
+            interpretation='SDK软件对齐深度与局部支撑面的基座坐标预览；未检查碰撞/可达性，不能直接下发机器人',
+        )
         from arm.source_validation import snapshot_provenance
         result.grasp_policy['source_provenance'] = snapshot_provenance(self)
         result.grasp_policy['data_origin'] = getattr(self, 'pair', {}).get('data_origin', 'unknown')

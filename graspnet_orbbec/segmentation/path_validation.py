@@ -356,11 +356,28 @@ def _execution_path_review(recognition, plan):
             or stages.get('human_confirmed') is not True or stages.get('boundary_source') != 'manual'):
         reasons.append(PREFIX+'verification_stages_incomplete')
     try:
-        from arm.wire_geometry import grasp_transforms, pixels_on_plane
+        from arm.wire_geometry import grasp_transforms, pixels_on_plane, pixels_with_aligned_depth
         coordinates = plan['coordinate_verification']
-        expected_path = pixels_on_plane(candidate['inward_path_xy'], np.asarray(coordinates['K'], float),
-                                        np.asarray(coordinates['D'], float),
-                                        policy['support_plane'], policy['center_height_over_board_m'])
+        metric_mode = coordinates.get('metric_mode', 'board_plane')
+        if metric_mode == 'sdk_sw_aligned_depth':
+            if policy.get('metric_source') != 'sdk_sw_aligned_depth_with_local_plane':
+                raise ValueError('metric_source_mismatch')
+            expected_path = pixels_with_aligned_depth(
+                candidate['inward_path_xy'],
+                np.asarray(coordinates['K'], float),
+                np.asarray(coordinates['D'], float),
+                np.asarray(coordinates['path_depth_z_m'], float),
+            )
+        elif metric_mode == 'board_plane':
+            expected_path = pixels_on_plane(
+                candidate['inward_path_xy'],
+                np.asarray(coordinates['K'], float),
+                np.asarray(coordinates['D'], float),
+                policy['support_plane'],
+                policy['center_height_over_board_m'],
+            )
+        else:
+            raise ValueError('unsupported_metric_mode')
         if not np.allclose(expected_path, validation['evidence']['path_camera_m'], atol=1e-9):
             raise ValueError('metric_path_projection_mismatch')
         computed = grasp_transforms(plan, coordinates['T_base_rgb'], coordinates['T_flange_grasp'])

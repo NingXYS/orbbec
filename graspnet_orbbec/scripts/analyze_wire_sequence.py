@@ -20,7 +20,7 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--sequence', type=Path, required=True, help='任务7序列根目录')
     p.add_argument('--out', type=Path, default=None)
-    p.add_argument('--binding', type=Path, default=ROOT/'configs/wire_handeye_037K.json')
+    p.add_argument('--binding', type=Path, default=ROOT/'configs/wire_handeye_00R6.json')
     p.add_argument('--config', type=Path, help='现有YOLO/SAM2视觉配置')
     p.add_argument('--stability-config', type=Path, default=ROOT/'configs/multiframe_experimental.yaml')
     p.add_argument('--reference-frame', help='manifest中的frame_id；默认第一张')
@@ -39,10 +39,17 @@ def parser():
 
 def main():
     args = parser().parse_args()
-    cfg = load_config(args.config)
     stability = StabilityConfig(**load_config(args.stability_config))
     if args.boundary_point and not args.geometry_preview:
         raise ValueError('--boundary-point需要--geometry-preview，坐标只属于指定参考帧')
+
+    bundle = HandeyeBundle(args.binding)
+    cfg_path = args.config
+    if cfg_path is None and isinstance(getattr(bundle, 'settings', None), dict):
+        rel_cfg = bundle.settings.get('config_file')
+        if rel_cfg:
+            cfg_path = ROOT / rel_cfg
+    cfg = load_config(cfg_path)
 
     def geometry(result, reference_snapshot):
         bridge = WireHandeyeBridge(bundle, reference_snapshot,
@@ -55,7 +62,6 @@ def main():
             confirm_body_boundary(result, xy, cfg)
         bridge.apply(result, cfg)
 
-    bundle = HandeyeBundle(args.binding)
     output = args.out or ROOT/'output/multiframe'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     report = analyze_sequence(bundle, args.sequence, output, cfg, stability=stability,
                               reference_id=args.reference_frame, allow_simulated=args.allow_simulated,

@@ -154,7 +154,9 @@ def build_motion_spec(recognition, candidate_id=None, *, frame_id='base_link',
         raise ValueError('抓取中心后退距离必须为正数毫米')
     if policy.get('support_plane') is None:
         raise ValueError('抓取目标缺少当前画面的米制支撑平面')
-    center_height = policy.get('center_height_over_board_m', plan.get('center_height_over_board_m'))
+    center_height = policy.get('center_height_over_board_m')
+    if center_height is None:
+        center_height = plan.get('center_height_over_board_m')
     if not isinstance(center_height, (int, float)) or not math.isfinite(center_height):
         raise ValueError('抓取目标缺少有限线材中心高度')
 

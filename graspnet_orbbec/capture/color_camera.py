@@ -64,7 +64,7 @@ class OrbbecColorCamera:
         if backend == 'auto':
             from capture.usb_detect import detect_capture_backend
             backend = detect_capture_backend()
-        if backend in ('gemini336l', 'gemini', 'gemini330', 'gemini336'):
+        if backend in ("gemini305", "orbbec_gemini305", "gemini336l", "gemini", "gemini330", "gemini336"):
             from capture.sdk_v2 import import_sdk_v2
             ob = import_sdk_v2()
         elif backend in ('dabai_dc1', 'dc1', 'astra', 'pyorbbec', 'astra_pro_plus'):

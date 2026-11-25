@@ -13,8 +13,9 @@ sys.path.insert(0, str(ROOT))
 
 from capture.align_vis import edge_overlay, measure_edge_alignment_px
 from capture.camera import AstraCamera, FileCamera, open_camera
+from capture.gemini305 import Gemini305Camera
 from capture.gemini336l import Gemini336LCamera
-from capture.usb_detect import GEMINI_336L_PID, detect_capture_backend, is_gemini330_pid
+from capture.usb_detect import GEMINI_305_PID, GEMINI_336L_PID, detect_capture_backend, is_gemini305_pid, is_gemini330_pid
 from common.config import Config
 
 
@@ -33,6 +34,8 @@ def test_open_camera_dispatches_gemini_without_sdk():
     cfg = Config({"camera": {"backend": "gemini336l"}})
     cam = open_camera(cfg)
     assert isinstance(cam, Gemini336LCamera)
+    cfg305 = Config({"camera": {"backend": "gemini305"}})
+    assert isinstance(open_camera(cfg305), Gemini305Camera)
 
 
 def test_open_camera_keeps_astra():
@@ -51,9 +54,11 @@ def test_open_camera_file():
 
 def test_gemini330_pid():
     assert is_gemini330_pid(GEMINI_336L_PID)
+    assert is_gemini305_pid(GEMINI_305_PID)
+    assert not is_gemini305_pid(GEMINI_336L_PID)
     assert not is_gemini330_pid(0x060F)
     backend = detect_capture_backend()
-    assert backend in ("gemini336l", "astra", "dabai_dc1")
+    assert backend in ("gemini305", "gemini336l", "astra", "dabai_dc1")
 
 
 def test_edge_overlay_perfect_align():

@@ -208,7 +208,12 @@ def run(cfg, args, input_channel, handeye_bridge=None, offline_session=None):
                     state.message = f'{chosen}交界已记录；请先分开粘连线材，路径存在歧义'
                 elif plan['status'] == 'base_frame_preview_ready':
                     xyz = np.asarray(plan['grasp_base_m']) * 1000
-                    suffix = '（棋盘面投影，尚非线材中心）' if plan['surface_projection_only'] else '（坐标预览）'
+                    if plan.get('depth_positioning_verified'):
+                        suffix = '（对齐深度3D预览）'
+                    elif plan['surface_projection_only']:
+                        suffix = '（棋盘面投影，尚非线材中心）'
+                    else:
+                        suffix = '（坐标预览）'
                     state.message = f'{chosen} 基座XYZ：{xyz[0]:.1f}, {xyz[1]:.1f}, {xyz[2]:.1f} mm {suffix}'
                 else:
                     state.message = f'{chosen}交界已确认；沿线身后退{plan["offset_mm"]:g}mm，待真实三维尺度'
@@ -248,7 +253,8 @@ def run(cfg, args, input_channel, handeye_bridge=None, offline_session=None):
         worker_started = True
         if not args.no_target:
             input_channel.start_stdin()
-        cv2.namedWindow(window, cv2.WINDOW_AUTOSIZE)
+        cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+        window_sized = False
         cv2.setMouseCallback(window, mouse)
         print("线材识别窗口已打开：R自动识别；左键在线身补正点、右键背景补负点；纠正后V复核线身，再Shift+左键确认交界。C清除，S保存，Q退出。", flush=True)
         if args.wire_auto:
@@ -335,6 +341,11 @@ def run(cfg, args, input_channel, handeye_bridge=None, offline_session=None):
                     else:
                         state.message = '取流暂停，目标词未提交，请恢复后重试'
             canvas = render_canvas(latest, state)
+            if not window_sized:
+                ch, cw = canvas.shape[:2]
+                if cw > 1680:
+                    cv2.resizeWindow(window, 1680, max(1, int(round(ch * 1680 / cw))))
+                window_sized = True
             cv2.imshow(window, canvas)
             if args.wire_preview and state.result is not None and not preview_saved:
                 out = Path(args.wire_preview)

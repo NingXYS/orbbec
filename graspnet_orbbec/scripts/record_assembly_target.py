@@ -99,7 +99,7 @@ def build_record(template, samples, *, root, report_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--target', type=Path, default=ROOT/'configs/wire_assembly_fixed_20261106.json')
-    parser.add_argument('--binding', type=Path, default=ROOT/'configs/wire_handeye_037K.json')
+    parser.add_argument('--binding', type=Path, default=ROOT/'configs/wire_handeye_00R6.json')
     args = parser.parse_args()
     target = args.target.resolve(strict=True)
     original = target.read_bytes()

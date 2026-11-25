@@ -1132,3 +1132,7 @@
 [10/26 18:19:52.226711][info][53819][Context.cpp:84] Context destroyed
 [10/26 18:19:52.226756][debug][54392][Pipeline.cpp:319] Frame received on pipeline! type=OB_FRAME_COLOR [**461 logs in 15959ms, last: 18:19:52.063269**]
 [10/26 18:19:52.226818][warning][54401][Pipeline.cpp:341] Pipeline source frameset queue fulled, drop the oldest frame! [**74 logs in 14419ms, last: 18:19:51.663230**]
+[11/24 11:12:45.389880][info][25010][HostTimestampProvider.cpp:36] Update clock type to: realtime(0)
+[11/24 11:13:36.142424][info][25184][HostTimestampProvider.cpp:36] Update clock type to: realtime(0)
+[11/24 11:14:43.430097][info][25369][HostTimestampProvider.cpp:36] Update clock type to: realtime(0)
+[11/24 11:15:32.295742][info][25526][HostTimestampProvider.cpp:36] Update clock type to: realtime(0)

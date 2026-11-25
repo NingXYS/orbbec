@@ -6,13 +6,14 @@ import os
 from pathlib import Path
 import subprocess
 import threading
+import time
 import uuid
 
 import cv2
 import numpy as np
 
 from arm.handeye_bridge import read_json, sha256
-from arm.stationary_capture import helpers, verify_snapshot
+from arm.stationary_capture import camera_capture_command, helpers, verify_snapshot
 from arm.wire_geometry import flange_transform
 
 
@@ -320,10 +321,12 @@ def capture_stationary_sequence(bundle, output, *, frames=5, scene_stationary_co
                 _capture_frame(directory/'capture', index)
             else:
                 with (directory/'camera.log').open('w') as log:
-                    subprocess.run(module.capture_command(bundle.root/'build/handeye_capture', directory/'capture',
-                                                          bundle.session['camera']), stdout=log,
+                    subprocess.run(camera_capture_command(bundle, directory/'capture'), stdout=log,
                                    stderr=subprocess.STDOUT, check=True, timeout=25, cwd=directory)
             directories.append(directory)
+        if not simulated:
+            # 确保最后一张图像接收时刻之后仍有>=0.5s连续机器人反馈覆盖。
+            time.sleep(0.6)
         robot, segments = receiver.finish()
         _write(root/'robot.json', robot)
         manifest.update(robot_report='robot.json', robot_report_sha256=sha256(root/'robot.json'),

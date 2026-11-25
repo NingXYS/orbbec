@@ -103,6 +103,335 @@ def pixels_on_plane(pixels, k, d, plane, height_m=0.0):
     return rays * scale[:, None]
 
 
+def pixels_with_aligned_depth(pixels, k, d, depth_z_m):
+    """用对齐深度（相机系 Z，米）结合原始 Brown 畸变内参反投影到相机三维系。"""
+    uv = np.asarray(pixels, dtype=float)
+    if uv.ndim != 2 or uv.shape[1] != 2 or not len(uv) or not np.isfinite(uv).all():
+        raise ValueError('路径必须为有限Nx2原图像素')
+    z = np.asarray(depth_z_m, dtype=float)
+    if z.shape != (len(uv),) or not np.isfinite(z).all() or np.any(z <= 0):
+        raise ValueError('对齐深度值必须为与像素一一对应的正有限米数')
+    rays = cv2.undistortPoints(uv.reshape(-1, 1, 2), np.asarray(k, float), np.asarray(d, float)).reshape(-1, 2)
+    return np.c_[rays[:, 0] * z, rays[:, 1] * z, z]
+
+
+def fit_depth_support_plane(depth_m, k, d, *, exclude_mask=None, focus_xyxy=None,
+                            min_depth_m=0.07, max_depth_m=1.50,
+                            inlier_threshold_m=0.004, min_inliers=300):
+    """从对齐深度图确定性拟合局部支撑平面；排除前景掩码并保证法向朝向相机。"""
+    depth = np.asarray(depth_m, dtype=float)
+    if depth.ndim != 2:
+        raise ValueError('对齐深度图必须为二维矩阵')
+    h, w = depth.shape
+    valid = np.isfinite(depth) & (depth >= float(min_depth_m)) & (depth <= float(max_depth_m))
+    if exclude_mask is not None:
+        mask = np.asarray(exclude_mask, dtype=bool)
+        if mask.shape != depth.shape:
+            raise ValueError('exclude_mask尺寸与深度图不一致')
+        dilated = cv2.dilate(mask.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
+        valid = valid & ~dilated
+    if focus_xyxy is not None:
+        box = np.asarray(focus_xyxy, dtype=float)
+        if box.shape != (4,) or not np.isfinite(box).all():
+            raise ValueError('focus_xyxy必须为4个有限数值')
+        x1 = max(0, int(np.floor(box[0])) - 120)
+        y1 = max(0, int(np.floor(box[1])) - 120)
+        x2 = min(w, int(np.ceil(box[2])) + 120)
+        y2 = min(h, int(np.ceil(box[3])) + 120)
+        if x2 > x1 and y2 > y1:
+            local = np.zeros_like(valid)
+            local[y1:y2, x1:x2] = valid[y1:y2, x1:x2]
+            if int(local.sum()) >= max(int(min_inliers) * 2, 800):
+                valid = local
+    ys, xs = np.nonzero(valid)
+    if len(xs) < int(min_inliers):
+        raise ValueError('对齐深度有效背景点不足，无法拟合局部支撑平面')
+    idx = np.linspace(0, len(xs) - 1, min(len(xs), 4096), dtype=int)
+    uv = np.column_stack([xs[idx], ys[idx]]).astype(float)
+    pts = pixels_with_aligned_depth(uv, k, d, depth[ys[idx], xs[idx]])
+
+    m = len(pts)
+    s1 = max(1, m // 7)
+    s2 = max(2, m // 3)
+    if s2 % m == 0:
+        s2 = 2
+    if s1 == s2:
+        s2 = (s1 + 1) % m
+    best_count = -1
+    best_err_sum = float('inf')
+    best_normal = None
+    best_origin = None
+    for t in range(256):
+        i0 = (t * 97) % m
+        i1 = (i0 + s1 + (t * 17)) % m
+        i2 = (i0 + s2 + (t * 31)) % m
+        if i0 == i1 or i1 == i2 or i0 == i2:
+            continue
+        n = np.cross(pts[i1] - pts[i0], pts[i2] - pts[i0])
+        norm = float(np.linalg.norm(n))
+        if norm < 1e-6:
+            continue
+        n /= norm
+        dist = np.abs((pts - pts[i0]) @ n)
+        mask_in = dist <= float(inlier_threshold_m)
+        cnt = int(mask_in.sum())
+        err_sum = float(dist[mask_in].sum()) if cnt > 0 else float('inf')
+        if cnt > best_count or (cnt == best_count and err_sum < best_err_sum):
+            best_count = cnt
+            best_err_sum = err_sum
+            best_normal = n
+            best_origin = pts[i0]
+    if best_normal is None or best_count < int(min_inliers):
+        raise ValueError('对齐深度无法拟合稳定的局部支撑平面')
+
+    normal = best_normal
+    origin = best_origin
+    for _ in range(2):
+        inlier_mask = np.abs((pts - origin) @ normal) <= float(inlier_threshold_m)
+        if int(inlier_mask.sum()) < int(min_inliers):
+            raise ValueError('对齐深度无法拟合稳定的局部支撑平面')
+        inliers = pts[inlier_mask]
+        origin = inliers.mean(axis=0)
+        _, _, vt = np.linalg.svd(inliers - origin, full_matrices=False)
+        normal = vt[-1]
+        normal /= np.linalg.norm(normal)
+
+    inlier_mask = np.abs((pts - origin) @ normal) <= float(inlier_threshold_m)
+    inlier_count = int(inlier_mask.sum())
+    if inlier_count < int(min_inliers):
+        raise ValueError('对齐深度无法拟合稳定的局部支撑平面')
+    inliers = pts[inlier_mask]
+    origin = inliers.mean(axis=0)
+    _, _, vt = np.linalg.svd(inliers - origin, full_matrices=False)
+    normal = vt[-1]
+    normal /= np.linalg.norm(normal)
+    if float(normal @ origin) > 0:
+        normal = -normal
+    rms = float(np.sqrt(np.mean(((inliers - origin) @ normal) ** 2)))
+    if not np.isfinite(rms) or rms > 0.006:
+        raise ValueError('对齐深度无法拟合稳定的局部支撑平面')
+    return {
+        'normal_camera': normal.tolist(),
+        'origin_camera_m': origin.tolist(),
+        'inlier_count': int(inlier_count),
+        'sample_count': int(m),
+        'inlier_rms_m': float(rms),
+        'inlier_threshold_m': float(inlier_threshold_m),
+        'source': 'sdk_sw_aligned_depth_local_plane',
+        'depth_used': True,
+    }
+
+
+def _reject_elevated_plane_bleed(raw_z, s, z_plane_path, boundary_xy, b_idx):
+    """在架空线场景剔除空洞边缘漏入的背景支撑面深度，保留与线身连续的有效段。"""
+    n_pts = len(raw_z)
+    elev = z_plane_path - raw_z
+    w0 = max(0, b_idx - 25)
+    w1 = min(n_pts, 80 if boundary_xy is None else (b_idx + 45))
+    win_idx = np.arange(w0, w1)
+    win_ok = win_idx[np.isfinite(elev[w0:w1])]
+
+    win_ref_elev = 0.0
+    if win_ok.size > 0:
+        win_vals = elev[win_ok]
+        if float(win_vals.max() - win_vals.min()) > 0.015:
+            fg_vals = win_vals[win_vals >= float(np.percentile(win_vals, 65)) - 0.008]
+            win_ref_elev = float(np.median(fg_vals)) if fg_vals.size > 0 else float(np.median(win_vals))
+        else:
+            win_ref_elev = float(np.median(win_vals))
+
+    all_ok = elev[np.isfinite(elev)]
+    high_all = all_ok[all_ok >= 0.020]
+    globally_elevated = high_all.size >= min(20, max(8, all_ok.size // 6))
+    if win_ref_elev < 0.015 and not globally_elevated:
+        return raw_z, 0
+
+    keep = np.zeros(n_pts, dtype=bool)
+    if win_ref_elev >= 0.015:
+        seed_floor = max(0.012, win_ref_elev - 0.015)
+        keep[win_ok[elev[win_ok] >= seed_floor]] = True
+    else:
+        keep[np.isfinite(elev) & (elev >= 0.015)] = True
+
+    if keep.any():
+        valid_idx = np.flatnonzero(np.isfinite(raw_z) & (raw_z > 0))
+        changed = True
+        while changed:
+            changed = False
+            for pos in range(len(valid_idx) - 1):
+                ia, ib = int(valid_idx[pos]), int(valid_idx[pos + 1])
+                if keep[ia] != keep[ib]:
+                    ds_ab = float(abs(s[ib] - s[ia]))
+                    dz_ab = float(abs(raw_z[ib] - raw_z[ia]))
+                    target = ib if keep[ia] else ia
+                    on_plane = bool(np.isfinite(elev[target]) and elev[target] < 0.008)
+                    max_dz = (0.003 + 0.0012 * ds_ab) if on_plane else (0.006 + 0.0015 * ds_ab)
+                    if ds_ab <= 15.0 and dz_ab <= max_dz:
+                        keep[ia] = keep[ib] = True
+                        changed = True
+
+    filtered = raw_z.copy()
+    before_n = int(np.isfinite(filtered).sum())
+    filtered[~keep] = np.nan
+    return filtered, before_n - int(np.isfinite(filtered).sum())
+
+
+def _corridor_depth_stats(uv, k, d, s, raw_z, valid_mask, boundary_xy, b_idx, offset_m):
+    """核验夹持走廊有效深度占比、最大空洞及夹持点到最近有效深度的距离。"""
+    n_pts = len(uv)
+    z_interp = np.interp(s, s[valid_mask], raw_z[valid_mask])
+    if boundary_xy is not None:
+        xyz_tent = pixels_with_aligned_depth(uv, k, d, z_interp)
+        tail_tent = xyz_tent[b_idx:]
+        if len(tail_tent) >= 2:
+            cum_m = np.r_[0.0, np.linalg.norm(np.diff(tail_tent, axis=0), axis=1).cumsum()]
+            g_rel = min(int(np.searchsorted(cum_m, float(offset_m), side='left')), len(tail_tent) - 1)
+            g_idx = b_idx + g_rel
+        else:
+            g_idx = n_pts - 1
+        c_start = max(0, b_idx - 10)
+        c_end = min(n_pts, g_idx + 1)
+    else:
+        c_start = 0
+        c_end = min(n_pts, 80)
+        g_idx = c_end - 1
+
+    corridor_valid = valid_mask[c_start:c_end]
+    head_ratio = float(corridor_valid.mean()) if len(corridor_valid) > 0 else 0.0
+    total_ratio = float(valid_mask.mean())
+    max_head_gap = 0
+    cur_gap = 0
+    for ok in corridor_valid:
+        if ok:
+            cur_gap = 0
+        else:
+            cur_gap += 1
+            if cur_gap > max_head_gap:
+                max_head_gap = cur_gap
+    grasp_nearest_valid_px = float(np.min(np.abs(s[valid_mask] - s[g_idx])))
+    if (int(corridor_valid.sum()) < min(8, len(corridor_valid))
+            or head_ratio < 0.5
+            or (boundary_xy is None and total_ratio < 0.5)
+            or max_head_gap > 15
+            or (boundary_xy is not None and grasp_nearest_valid_px > 12.0)):
+        raise ValueError('线身有效对齐深度不足或空洞过大')
+    return z_interp, head_ratio, total_ratio, max_head_gap, grasp_nearest_valid_px
+
+
+def extract_wire_depth_path(inward_path_xy, depth_m, k, d, *, owner_mask=None,
+                            plane=None, boundary_xy=None, offset_m=0.014,
+                            min_depth_m=0.07, max_depth_m=1.50):
+    """沿二维中心线提取对齐深度，前景消歧、弧长插值与局部线性平滑后输出三维路径。"""
+    uv = np.asarray(inward_path_xy, dtype=float)
+    if uv.ndim != 2 or uv.shape[1] != 2 or len(uv) < 2 or not np.isfinite(uv).all():
+        raise ValueError('路径必须为至少两点的有限Nx2像素')
+    depth = np.asarray(depth_m, dtype=float)
+    if depth.ndim != 2:
+        raise ValueError('对齐深度图必须为二维矩阵')
+    h, w = depth.shape
+    mask_arr = None
+    if owner_mask is not None:
+        mask_arr = np.asarray(owner_mask, dtype=bool)
+        if mask_arr.shape != depth.shape:
+            raise ValueError('owner_mask尺寸与深度图不一致')
+    b_idx = 0
+    if boundary_xy is not None:
+        b_pt = np.asarray(boundary_xy, dtype=float)
+        if b_pt.shape != (2,) or not np.isfinite(b_pt).all():
+            raise ValueError('交界位置必须是有限原图像素坐标')
+        b_idx = int(np.linalg.norm(uv - b_pt, axis=1).argmin())
+    if not np.isfinite(offset_m) or float(offset_m) <= 0:
+        raise ValueError('偏移距离必须为正数，单位米')
+
+    z_plane_path = None
+    if plane is not None:
+        n = np.asarray(plane['normal_camera'], dtype=float)
+        o = np.asarray(plane['origin_camera_m'], dtype=float)
+        if n.shape != (3,) or o.shape != (3,) or abs(np.linalg.norm(n) - 1) > 1e-6:
+            raise ValueError('支撑平面参数无效')
+        rays2 = cv2.undistortPoints(uv.reshape(-1, 1, 2), np.asarray(k, float), np.asarray(d, float)).reshape(-1, 2)
+        rays3 = np.c_[rays2, np.ones(len(rays2))]
+        den = rays3 @ n
+        o_dot_n = float(o @ n)
+        z_plane_path = np.where(np.abs(den) > 1e-6, o_dot_n / den, np.inf)
+
+    n_pts = len(uv)
+    raw_z = np.full(n_pts, np.nan, dtype=float)
+    min_d, max_d = float(min_depth_m), float(max_depth_m)
+    for i in range(n_pts):
+        ci = int(round(uv[i, 0]))
+        ri = int(round(uv[i, 1]))
+        if not (0 <= ci < w and 0 <= ri < h):
+            continue
+        x0, x1 = max(0, ci - 2), min(w, ci + 3)
+        y0, y1 = max(0, ri - 2), min(h, ri + 3)
+        patch = depth[y0:y1, x0:x1]
+        valid_patch = np.isfinite(patch) & (patch >= min_d) & (patch <= max_d)
+        if mask_arr is not None:
+            vals = patch[valid_patch & mask_arr[y0:y1, x0:x1]]
+            if vals.size == 0:
+                cx0, cx1 = max(0, ci - 1), min(w, ci + 2)
+                cy0, cy1 = max(0, ri - 1), min(h, ri + 2)
+                p3 = depth[cy0:cy1, cx0:cx1]
+                vals = p3[np.isfinite(p3) & (p3 >= min_d) & (p3 <= max_d)]
+        else:
+            vals = patch[valid_patch]
+        if z_plane_path is not None and vals.size > 0 and np.isfinite(z_plane_path[i]) and z_plane_path[i] > 0:
+            vals = vals[vals <= z_plane_path[i] + 0.008]
+        if vals.size == 0:
+            continue
+        if float(vals.max() - vals.min()) > 0.006:
+            cutoff = float(np.percentile(vals, 35)) + 0.004
+            fg = vals[vals <= cutoff]
+            if fg.size > 0:
+                vals = fg
+        raw_z[i] = float(np.median(vals))
+
+    s = np.r_[0.0, np.linalg.norm(np.diff(uv, axis=0), axis=1).cumsum()]
+    plane_bleed_rejected = 0
+    if z_plane_path is not None:
+        raw_z, plane_bleed_rejected = _reject_elevated_plane_bleed(raw_z, s, z_plane_path, boundary_xy, b_idx)
+
+    valid_mask = np.isfinite(raw_z) & (raw_z > 0)
+    if int(valid_mask.sum()) < min(8, n_pts):
+        raise ValueError('线身有效对齐深度不足或空洞过大')
+
+    z_interp, head_ratio, total_ratio, max_head_gap, grasp_nearest_valid_px = _corridor_depth_stats(
+        uv, k, d, s, raw_z, valid_mask, boundary_xy, b_idx, offset_m
+    )
+
+    half = min(7, max(2, n_pts // 4))
+    z_smooth = np.empty(n_pts, dtype=float)
+    for i in range(n_pts):
+        lo = max(0, i - half)
+        hi = min(n_pts, i + half + 1)
+        sw = s[lo:hi] - s[i]
+        zw = z_interp[lo:hi]
+        s_mean = float(sw.mean())
+        z_mean = float(zw.mean())
+        denom = float(np.sum((sw - s_mean) ** 2))
+        if len(sw) >= 2 and denom > 1e-12:
+            slope = float(np.sum((sw - s_mean) * (zw - z_mean)) / denom)
+            val = z_mean - slope * s_mean
+        else:
+            val = z_mean
+        z_smooth[i] = val if (np.isfinite(val) and min_d <= val <= max_d) else float(z_interp[i])
+
+    xyz_m = pixels_with_aligned_depth(uv, k, d, z_smooth)
+    diagnostics = {
+        'valid_samples': int(valid_mask.sum()),
+        'total_samples': int(n_pts),
+        'head_valid_ratio': head_ratio,
+        'total_valid_ratio': total_ratio,
+        'max_head_gap_px': int(max_head_gap),
+        'grasp_nearest_valid_px': grasp_nearest_valid_px,
+        'plane_bleed_rejected': int(plane_bleed_rejected),
+        'z_min_m': float(z_smooth.min()),
+        'z_max_m': float(z_smooth.max()),
+    }
+    return xyz_m, z_smooth, diagnostics
+
+
 def grasp_transforms(plan, t_base_rgb, t_flange_grasp=None, clearance_m=0.03):
     """工具坐标定义：X为闭合轴、Z为朝支撑面的接近轴，Y补成右手系。"""
     base_rgb = rigid_transform(t_base_rgb)

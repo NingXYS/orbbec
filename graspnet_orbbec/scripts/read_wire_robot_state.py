@@ -127,7 +127,7 @@ def receive_state(bundle, seconds=3):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--binding', type=Path, default=ROOT/'configs/wire_handeye_037K.json')
+    p.add_argument('--binding', type=Path, default=ROOT/'configs/wire_handeye_00R6.json')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     if args.out.exists():

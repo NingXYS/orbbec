@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -10,6 +11,29 @@ import numpy as np
 
 from arm.handeye_bridge import read_json, sha256
 from arm.wire_geometry import flange_transform
+
+
+def resolve_v2_python():
+    for candidate in (
+        os.environ.get('ORBBEC_V2_PYTHON'),
+        '/home/ning/Yolo/.venv/bin/python',
+        sys.executable,
+    ):
+        if candidate and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise ValueError('找不到可运行 PyOrbbecSDK v2 的 Python 解释器')
+
+
+def camera_capture_command(bundle, pending_dir):
+    module = helpers(bundle)
+    if getattr(bundle, 'localization_mode', 'board_plane') == 'sdk_sw_aligned_depth':
+        script = Path(__file__).resolve().parent / 'gemini305_capture.py'
+        return [
+            resolve_v2_python(),
+            str(script),
+            *module.capture_command(script, pending_dir, bundle.session['camera'])[1:],
+        ]
+    return module.capture_command(bundle.root/'build/handeye_capture', pending_dir, bundle.session['camera'])
 
 
 def helpers(bundle):
@@ -118,8 +142,7 @@ def capture_snapshot(bundle, output):
                 '--channel', channel, '--firmware-report', str(bundle.root/bundle.settings['firmware_report']),
                 '--seconds', '4', '--output', str(output/'robot.json')],
                 stdout=robot_log, stderr=subprocess.STDOUT, cwd=output)
-            subprocess.run(module.capture_command(bundle.root/'build/handeye_capture', output/'capture',
-                                                   bundle.session['camera']),
+            subprocess.run(camera_capture_command(bundle, output/'capture'),
                            stdout=camera_log, stderr=subprocess.STDOUT, check=True, timeout=25, cwd=output)
             if receiver.wait(timeout=12) != 0:
                 raise ValueError('被动反馈检查失败，查看robot.log')

@@ -9,6 +9,7 @@ ORBBEC_VID = 0x2BC5
 ASTRA_PRO_PLUS_DEPTH_PID = 0x060F
 ASTRA_PRO_PLUS_COLOR_PID = 0x050F
 GEMINI_336L_PID = 0x0807
+GEMINI_305_PID = 0x0840
 DABAI_DC1_DEPTH_PID = 0x0657
 DABAI_DC1_COLOR_PID = 0x0557
 # Gemini 330 系列常见 PID 段（335/336/330 及 L 变体）
@@ -55,13 +56,19 @@ def is_gemini330_pid(pid: int) -> bool:
     return GEMINI330_PID_MIN <= int(pid) <= GEMINI330_PID_MAX
 
 
-def detect_capture_backend() -> str:
-    """按插入设备选择 capture backend：gemini336l / dabai_dc1 / astra。
+def is_gemini305_pid(pid: int) -> bool:
+    return int(pid) == GEMINI_305_PID
 
-    两台都在时优先 Gemini 336L（当前主采集设备）。
+
+def detect_capture_backend() -> str:
+    """按插入设备选择 capture backend：gemini305 / gemini336l / dabai_dc1 / astra。
+
+    优先匹配当前已接入的高分辨率设备（Gemini 305 优先，其次 Gemini 336L）。
     """
     devices = list_orbbec_usb()
     pids = {int(d["pid"]) for d in devices}
+    if GEMINI_305_PID in pids or any(is_gemini305_pid(p) for p in pids):
+        return "gemini305"
     if GEMINI_336L_PID in pids or any(is_gemini330_pid(p) for p in pids):
         return "gemini336l"
     if DABAI_DC1_DEPTH_PID in pids:
