@@ -1,6 +1,33 @@
 # Piper X 真机视觉抓取：日常操作
 
-更新：2026-11-05，Asia/Taipei。适用于**采集新场景**，按顺序操作；任一步失败即停止，不跳到执行。
+更新：2026-11-25，Asia/Taipei。
+
+## 快速启动（推荐：YOLO-Seg 全自动流程，无需手动点图）
+
+现在已支持 YOLO-Seg（第一级线束+端子分割 + 第二级局部暗线追踪兜底）自动定位金属/绝缘交界并计算 3D 夹持点，日常只需 **2 个终端、2 条命令**，无需再开 OpenCV 窗口、无需 Shift+左键点选交界、也无需手动复制目录或输入候选 ID：
+
+1. **终端 A**（启动官方驱动、MoveIt 与 RViz）：
+   ```bash
+   cd ~/orbbec
+   bash bringup/piper_x/start_real_control.sh
+   ```
+   等待出现 `You can start planning now!`。
+2. **终端 B**（一键采图 → 自动识别 → 选最优候选 → MoveIt 规划/执行）：
+   ```bash
+   cd ~/orbbec/graspnet_orbbec
+   # 默认只做 MoveIt 规划验收（不发送真机运动）：
+   bash scripts/run_auto_wire_grasp.sh
+
+   # 确认规划无误后，真机执行（默认带固定装配转移）：
+   bash scripts/run_auto_wire_grasp.sh --execute
+   ```
+   常用可选参数：`--auto-enable`（仅与 `--execute` 同用，执行前自动使能机械臂）、`--no-assembly`（仅抓取抬升，不转移到装配点）、`--snapshot <dir>`（复用已有快照跳过采图）。
+
+---
+
+## 保留兜底流程：SAM2 交互预览与人工确认
+
+若遇到未训练过的新线材/极端遮挡导致 YOLO-Seg 未检出，仍可按下面原步骤使用 SAM2 交互确认：
 
 当前工程在 `~/orbbec`。迁移后请按实际位置调整 `cd`，保持 `orbbec` 与 `PIPER X` 同级。新终端的目录和变量相互独立；下面每个代码块只在指定终端运行，不需要 `orbbec_root`。
 

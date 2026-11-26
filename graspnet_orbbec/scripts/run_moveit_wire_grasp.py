@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from arm.moveit_wire_adapter import build_motion_spec, load_recognition, write_json_exclusive
+from arm.moveit_wire_adapter import (build_motion_spec, flip_parallel_jaw_stages_180,
+                                     load_recognition, write_json_exclusive)
 from arm.handeye_bridge import sha256
 from arm.feedback_safety import MotionAudit, update_joints, require_joints
 from arm.assembly_target import (flange_lever_bounds, limit_flange_speed, load_assembly_target,
@@ -41,7 +42,7 @@ from moveit_msgs.msg import (
     PositionConstraint,
     RobotState,
 )
-from moveit_msgs.srv import GetPositionFK, GetCartesianPath, GetStateValidity
+from moveit_msgs.srv import GetPositionFK, GetPositionIK, GetCartesianPath, GetStateValidity
 from rcl_interfaces.srv import GetParameters
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -566,6 +567,49 @@ class WireMoveGroup(Node):
             raise ValueError('装配目标官方正解校验失败')
         return matrix_from_pose(response.pose_stamped[0].pose)
 
+    def check_stage_ik(self, pose_dict):
+        req = GetPositionIK.Request()
+        req.ik_request.group_name = self.args.group
+        req.ik_request.ik_link_name = self.args.tip_link
+        req.ik_request.avoid_collisions = True
+        req.ik_request.timeout.sec = 2
+        ps = PoseStamped()
+        ps.header.frame_id = self.args.base_frame
+        ps.pose = pose_matrix(pose_dict)
+        req.ik_request.pose_stamped = ps
+        resp = self._call_service(GetPositionIK, 'compute_ik', req)
+        ok = resp.error_code.val == MoveItErrorCodes.SUCCESS
+        joints = [float(v) for v in resp.solution.joint_state.position[:6]] if ok else []
+        return ok, int(resp.error_code.val), joints
+
+    def resolve_parallel_jaw_symmetry(self, spec):
+        def _eval(candidate_spec):
+            smap = {s['name']: s for s in candidate_spec['stages']}
+            pre_ok, pre_code, pre_j = self.check_stage_ik(smap['pregrasp']['pose'])
+            grp_ok, grp_code, grp_j = self.check_stage_ik(smap['grasp']['pose'])
+            both = pre_ok and grp_ok
+            max_j6 = max(abs(pre_j[5]), abs(grp_j[5])) if both else float('inf')
+            return {
+                'ok': both,
+                'pregrasp_code': pre_code,
+                'grasp_code': grp_code,
+                'max_abs_j6_rad': round(max_j6, 4) if both else None,
+            }, max_j6
+
+        orig_info, orig_j6 = _eval(spec)
+        if orig_info['ok'] and orig_j6 <= 2.4:
+            return {'applied': False, 'flip_deg': 0, 'orig_ik': orig_info, 'flipped_ik': None}
+
+        flipped_spec = flip_parallel_jaw_stages_180(spec)
+        flip_info, flip_j6 = _eval(flipped_spec)
+        if flip_info['ok'] and (not orig_info['ok'] or flip_j6 < orig_j6):
+            spec['stages'] = flipped_spec['stages']
+            spec['grasp_closing_direction_base'] = flipped_spec['grasp_closing_direction_base']
+            return {'applied': True, 'flip_deg': 180, 'orig_ik': orig_info, 'flipped_ik': flip_info}
+        if orig_info['ok']:
+            return {'applied': False, 'flip_deg': 0, 'orig_ik': orig_info, 'flipped_ik': flip_info}
+        raise RuntimeError('pregrasp/grasp在0°与180°对称朝向下均无可用IK解，请调整线材摆放或机械臂初始位姿')
+
     def validate_assembly_goal(self, stage):
         if self.args.expected_parent_frame != 'link6':
             raise ValueError('装配目标法兰必须使用 link6')
@@ -839,6 +883,7 @@ class WireMoveGroup(Node):
 
 def run_motion_sequence(node, args, spec, report, recheck_source):
     """成功完成闭合及抬升后才转移；任一异常直接中断，不自动松爪。"""
+    report['feedback_checks']['parallel_jaw_ik_symmetry'] = node.resolve_parallel_jaw_symmetry(spec)
     assembly = next((stage for stage in spec['stages'] if stage['name'] == 'assembly'), None)
     if args.execute:
         recheck_source()

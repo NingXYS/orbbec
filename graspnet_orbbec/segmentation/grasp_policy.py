@@ -146,25 +146,53 @@ def apply_grasp_policy(result, cfg, boundaries=None, metric_paths=None):
             source = ('model_prediction' if candidate.get('kind') == 'terminal_model_guided_boundary_path'
                       else 'manual' if candidate['id'] in boundaries else 'none')
         human = source == 'manual' and plan.get('boundary_confirmed') is True
+        yolo_auto_allowed = (
+            result.automation.get('method') == 'yolo_seg'
+            and bool(cfg.get_path('wire.auto.yolo_seg.auto_confirm_boundary', False))
+        )
+        auto_verified = (
+            yolo_auto_allowed
+            and source == 'yolo_auto'
+            and plan.get('boundary_confirmed') is True
+            and candidate.get('yolo_boundary_stage') in ('stage1_matched', 'stage2_matched')
+            and bool(candidate.get('terminal_model_evidence'))
+        )
+        boundary_verified = human or auto_verified
         plan['instance_id'] = candidate.get('instance_id')
-        plan['boundary_verification'] = {'source': source, 'human_confirmed': human,
-                                         'point_available': plan.get('boundary_confirmed') is True}
+        boundary_verif = {
+            'source': source,
+            'human_confirmed': human,
+            'point_available': plan.get('boundary_confirmed') is True,
+        }
+        if auto_verified:
+            boundary_verif['auto_confirmed'] = True
+        plan['boundary_verification'] = boundary_verif
         validation = build_path_validation(result, candidate, plan, data.get('xyz_m'))
         plan['visual_path_validation'] = validation
         plan['readiness_blockers'] = list(validation['rejection_reasons'])
         plan['readiness_blockers'].extend(mask_review['rejection_reasons'])
-        if plan.get('boundary_confirmed') and not human:
+        if plan.get('boundary_confirmed') and not boundary_verified:
             plan['readiness_blockers'].append('visual_path_boundary_not_manually_verified')
-        plan['verification_stages'] = {
-            'boundary_source': source, 'human_confirmed': human,
-            'instance_path_verified': validation['passed'], 'coordinate_calculation_succeeded': False}
+        verif_stages = {
+            'boundary_source': source,
+            'human_confirmed': human,
+            'instance_path_verified': validation['passed'],
+            'coordinate_calculation_succeeded': False,
+        }
+        if auto_verified:
+            verif_stages['auto_confirmed'] = True
+        plan['verification_stages'] = verif_stages
         plans.append(plan)
+    yolo_auto_policy = (
+        result.automation.get('method') == 'yolo_seg'
+        and bool(cfg.get_path('wire.auto.yolo_seg.auto_confirm_boundary', False))
+    )
     result.grasp_policy = {
         'anchor': 'terminal_insulation_boundary', 'offset_mm': offset,
         'closing_rule': 'perpendicular_to_local_wire_tangent',
         'closing_angle_range_deg': [85.0, 90.0],
         'closing_angle_preferred_deg': 90.0,
-        'boundary_confirmation': 'manual_per_snapshot',
+        'boundary_confirmation': 'yolo_auto_per_snapshot' if yolo_auto_policy else 'manual_per_snapshot',
         'metric_source': 'aligned_camera_path_m',
         'robot_pose_valid': False, 'tcp_compensation_applied': False,
         'policy_version': 'wire-v2-total14mm' if offset == 14 else 'legacy-comparison-only',

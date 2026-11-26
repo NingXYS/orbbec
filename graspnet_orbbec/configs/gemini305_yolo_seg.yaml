@@ -1,0 +1,98 @@
+# Orbbec Gemini 305 + YOLO-Seg 第一级主识别配置
+camera:
+  backend: gemini305
+  serial: CV2C861000R6
+  align_mode: SW
+  target_distortion: true
+  color_width: 1280
+  color_height: 800
+  color_format: RGB
+  color_fps: 30
+  depth_width: 1280
+  depth_height: 800
+  depth_format: Y16
+  depth_fps: 30
+  laser: true
+  min_depth_m: 0.07
+  max_depth_m: 1.50
+  timeout_ms: 2000
+  startup_timeout_ms: 10000
+  warmup_frames: 10
+  max_receive_delta_ms: 100
+
+workspace:
+  z_min: 0.08
+  z_max: 1.20
+  use_table_plane: true
+  table_inlier_dist: 0.010
+  height_min_m: 0.006
+  height_max_m: 0.30
+  roi_margin_px: 40
+  plane_sample_n: 12000
+  plane_reuse_frames: 8
+
+locator:
+  min_depth_m: 0.07
+  max_depth_m: 1.50
+  min_valid_points: 50
+  bbox_shrink: 0.08
+  depth_band_m: 0.06
+  max_locate_ms: 50
+
+wire:
+  min_sam_score: 0.5
+  checkpoint: weights/sam2/sam2.1_hiera_small.pt
+  model_config: configs/sam2.1/sam2.1_hiera_s.yaml
+  crop_margin_px: 24
+  max_mask_fraction: 0.65
+  inset_px: 12
+  grasp_policy:
+    offset_mm: 14
+  auto:
+    method: yolo_seg
+    roi_xyxy: null
+    roi_reference_size_wh: null
+    terminal_enabled: true
+    terminal_label: 线材金属端子
+    terminal_confidence: 0.45
+    terminal_path_max_distance_px: 20
+    terminal_match:
+      max_gap_px: 10
+      endpoint_zone_px: 40
+      max_axis_angle_deg: 40
+      min_aspect_ratio: 1.5
+      min_score: 0.55
+      ambiguity_margin: 0.15
+    terminal_auto_boundary: true
+    yolo_seg:
+      weights: /home/ning/Yolo/runs/segment/wire_terminal_v1/weights/best.pt
+      imgsz: 1280
+      raw_conf: 0.15
+      raw_iou: 0.90
+      wire_class_ids: [0]
+      terminal_class_ids: [1]
+      wire_conf: 0.15
+      terminal_conf: 0.45
+      terminal_nms_iou: 0.50
+      terminal_mask_nms_iou: 0.40
+      subtract_terminals: true
+      min_wire_component_area: 100
+      prune_spur_px: 20.0
+      keep_only_terminal_candidates: true
+      auto_confirm_boundary: true
+      merge_containment_thresh: 0.75
+      merge_overlap_ratio: 0.18
+      merge_overlap_px: 120
+      merge_max_angle_deg: 30.0
+      stage1_contact_gap_px: 10
+      min_inward_px: 30
+      stage2:
+        enabled: true
+        kernel_size: 25
+        trace_radius_px: 240
+        min_blackhat: 45.0
+        end_dominance_ratio: 1.6
+        seed_radius_px: 14
+        min_trace_length_px: 45.0
+        min_wire_width_px: 2.5
+        max_wire_width_px: 22.0

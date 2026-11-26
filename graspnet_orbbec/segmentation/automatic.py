@@ -429,7 +429,8 @@ def _terminal_pair_evidence(result, detection, terminal_mask, instance, cfg, cac
     arc = np.r_[0., np.linalg.norm(np.diff(path, axis=0), axis=1).cumsum()]
     endpoint = 0 if arc[index] <= arc[-1]-arc[index] else 1
     endpoint_arc = float(min(arc[index], arc[-1]-arc[index]))
-    lo, hi = max(0, index-8), min(len(path)-1, index+8)
+    tangent_window = max(2, int(cfg.get_path('wire.auto.terminal_match.tangent_window_px', 8)))
+    lo, hi = max(0, index-tangent_window), min(len(path)-1, index+tangent_window)
     tangent = path[hi]-path[lo]
     norm = np.linalg.norm(tangent)
     alignment = abs(float(axis @ tangent/norm)) if norm else 0.0
@@ -650,6 +651,7 @@ class AutomaticWireRecognizer:
         self.segmenter = segmenter or Sam2WireSegmenter(self.cfg)
         self.generator = None
         self.terminal_model = None
+        self.yolo_seg_model = None
         self.terminal_model_class = None
         self.terminal_runtime_error = None
         self.generation_stats = {}
@@ -808,6 +810,9 @@ class AutomaticWireRecognizer:
         image = image[y1:y2, x1:x2]
         self.seed_roi_xyxy = list(roi)
         self.generation_stats = {}
+        method = self.cfg.get_path('wire.auto.method', 'line_prompts')
+        if method == 'yolo_seg':
+            return self._recognize_yolo_seg(full_image, image, roi)
         start = time.perf_counter()
         detections, terminal_masks, terminal_error = [], [], None
         terminal_enabled = self.cfg.get_path('wire.auto.terminal_enabled', True)
@@ -881,5 +886,262 @@ class AutomaticWireRecognizer:
             result.automation['terminal_status'] = 'disabled'
             result.warnings.append('端子模型已关闭；仅显示几何端部候选')
         prune_continuing_endpoints(result, self.cfg)
+        result.elapsed_s = time.perf_counter() - start
+        return result
+
+    def _load_yolo_seg_model(self):
+        if self.yolo_seg_model is not None:
+            return self.yolo_seg_model
+        weights = Path(
+            self.cfg.get_path(
+                'wire.auto.yolo_seg.weights',
+                self.cfg.get_path('wire.auto.terminal_weights', '../best.pt'),
+            )
+        )
+        if not weights.is_absolute():
+            weights = ROOT / weights
+        if not weights.is_file():
+            raise FileNotFoundError(f'YOLO-Seg 权重不存在：{weights}')
+        self.prepare_terminal_runtime()
+        if self.terminal_runtime_error is not None:
+            raise RuntimeError(self.terminal_runtime_error)
+        self.yolo_seg_model = self.terminal_model_class(str(weights.resolve()))
+        if getattr(self.yolo_seg_model, 'task', None) != 'segment':
+            raise ValueError('YOLO-Seg 模型必须是 segment 任务')
+        return self.yolo_seg_model
+
+    def _recognize_yolo_seg(self, full_image, roi_image, roi):
+        from segmentation.yolo_wire import (
+            evaluate_stage1_terminals,
+            merge_wire_fragments,
+            predict_yolo_wire_terminal,
+            trace_wire_from_terminal,
+        )
+
+        start = time.perf_counter()
+        h, w = full_image.shape[:2]
+        x1, y1, x2, y2 = roi
+
+        def restore(mask):
+            output = np.zeros((h, w), bool)
+            output[y1:y2, x1:x2] = mask
+            return output
+
+        model = self._load_yolo_seg_model()
+        pred = predict_yolo_wire_terminal(model, roi_image, self.cfg)
+        detections = pred['detections']
+        terminal_masks = [restore(m) for m in pred['terminal_masks']]
+        for detection in detections:
+            box = np.asarray(detection['bbox_xyxy']) + [x1, y1, x1, y1]
+            detection['bbox_xyxy'] = box.tolist()
+
+        wire_masks = [restore(m) for m in pred['wire_masks']]
+        wire_scores = pred['wire_scores']
+        wire_union_mask = restore(pred['wire_union_mask'])
+
+        if wire_masks:
+            result = analyze_instance_masks(
+                full_image,
+                wire_masks,
+                crop_xyxy=roi,
+                scores=wire_scores,
+                inset_px=float(self.cfg.get_path('wire.inset_px', 12)),
+                prune_spur_px=float(self.cfg.get_path('wire.auto.yolo_seg.prune_spur_px', 20.0)),
+            )
+        else:
+            blank = np.zeros((h, w), bool)
+            result = WireResult(
+                full_image.copy(),
+                blank,
+                blank.copy(),
+                np.empty((0, 2), int),
+                [],
+                0.0,
+                0.0,
+                list(roi),
+                ['YOLO-Seg 未分出线身；端子检测单独保留'],
+            )
+
+        instance_debug = result.automation.get('duplicate_wire_hypotheses', [])
+        result.automation = {
+            'duplicate_wire_hypotheses': instance_debug,
+            'method': 'yolo_seg',
+            'manual_prompts': False,
+            'sam_loaded': False,
+            'generated_masks': len(wire_masks),
+            'external_api_calls': 0,
+            'roi_xyxy_original_rgb': list(roi),
+            'yolo_seg_stats': pred['stats'],
+            'timing_s': {'yolo_seg': pred['stats']['infer_s'], 'sam': 0.0},
+            'terminal_boundary_suggestions': {},
+            'terminal_guided_candidates': [],
+        }
+        for candidate in result.candidates:
+            candidate['terminal_model_evidence'] = []
+            candidate['terminal_status'] = 'geometry_only'
+
+        terminal_enabled = self.cfg.get_path('wire.auto.terminal_enabled', True)
+        if terminal_enabled:
+            attach_terminals(result, detections, terminal_masks, self.cfg)
+            if self.cfg.get_path('wire.auto.terminal_auto_boundary', False):
+                attach_terminal_guided_boundaries(result, self.cfg)
+            result.automation['terminal_status'] = 'ok'
+        else:
+            result.automation['terminal_status'] = 'disabled'
+
+        prune_continuing_endpoints(result, self.cfg)
+        stage1_summary = evaluate_stage1_terminals(result, wire_union_mask, self.cfg)
+
+        stage2_enabled = bool(self.cfg.get_path('wire.auto.yolo_seg.stage2.enabled', True))
+        unmatched_ids = [
+            e['terminal_id']
+            for e in stage1_summary['terminals']
+            if e['status'] == 'stage1_unmatched_needs_stage2'
+        ]
+        stage2_info = {
+            'enabled': stage2_enabled,
+            'triggered_ids': unmatched_ids,
+            'rescued_ids': [],
+            'failed': {},
+            'attempts': [],
+            'elapsed_s': 0.0,
+        }
+        if stage2_enabled and unmatched_ids:
+            t_s2 = time.perf_counter()
+            traced_ids = set()
+            stage2_failures = {}
+            for tid in unmatched_ids:
+                t_idx = next(
+                    (i for i, d in enumerate(detections) if d.get('id') == tid),
+                    None,
+                )
+                if t_idx is None:
+                    continue
+                other_masks = [m for i, m in enumerate(terminal_masks) if i != t_idx]
+                exclude = np.logical_or.reduce(other_masks) if other_masks else None
+                trace = trace_wire_from_terminal(
+                    full_image,
+                    terminal_masks[t_idx],
+                    exclude_mask=exclude,
+                    cfg=self.cfg,
+                )
+                stage2_info['attempts'].append(
+                    {
+                        'terminal_id': tid,
+                        'ok': trace['ok'],
+                        'reason': trace.get('reason'),
+                        'trace_length_px': trace.get('trace_length_px'),
+                        'median_width_px': trace.get('median_width_px'),
+                        'probe_stats': trace.get('probe_stats'),
+                    }
+                )
+                if trace['ok']:
+                    traced_mask = np.zeros((h, w), bool)
+                    traced_mask[y1:y2, x1:x2] = trace['mask'][y1:y2, x1:x2]
+                    wire_masks.append(traced_mask)
+                    wire_scores.append(float(trace['score']))
+                    traced_ids.add(tid)
+                else:
+                    stage2_failures[tid] = trace.get('reason') or 'stage2_failed'
+
+            if traced_ids:
+                wire_masks, wire_scores, _ = merge_wire_fragments(wire_masks, wire_scores, self.cfg)
+                wire_union_mask = np.logical_or.reduce(wire_masks) if wire_masks else np.zeros((h, w), bool)
+                result = analyze_instance_masks(
+                    full_image,
+                    wire_masks,
+                    crop_xyxy=roi,
+                    scores=wire_scores,
+                    inset_px=float(self.cfg.get_path('wire.inset_px', 12)),
+                    prune_spur_px=float(self.cfg.get_path('wire.auto.yolo_seg.prune_spur_px', 20.0)),
+                )
+                result.automation = {
+                    'duplicate_wire_hypotheses': result.automation.get('duplicate_wire_hypotheses', []),
+                    'method': 'yolo_seg',
+                    'manual_prompts': False,
+                    'sam_loaded': False,
+                    'generated_masks': len(wire_masks),
+                    'external_api_calls': 0,
+                    'roi_xyxy_original_rgb': list(roi),
+                    'yolo_seg_stats': pred['stats'],
+                    'timing_s': {'yolo_seg': pred['stats']['infer_s'], 'sam': 0.0},
+                    'terminal_boundary_suggestions': {},
+                    'terminal_guided_candidates': [],
+                    'terminal_status': 'ok' if terminal_enabled else 'disabled',
+                }
+                for candidate in result.candidates:
+                    candidate['terminal_model_evidence'] = []
+                    candidate['terminal_status'] = 'geometry_only'
+                if terminal_enabled:
+                    attach_terminals(result, detections, terminal_masks, self.cfg)
+                    if self.cfg.get_path('wire.auto.terminal_auto_boundary', False):
+                        attach_terminal_guided_boundaries(result, self.cfg)
+                prune_continuing_endpoints(result, self.cfg)
+
+            stage2_summary = evaluate_stage1_terminals(
+                result,
+                wire_union_mask,
+                self.cfg,
+                stage2_rescued_ids=traced_ids,
+                stage2_failures=stage2_failures,
+            )
+            stage2_info['rescued_ids'] = [
+                e['terminal_id'] for e in stage2_summary['terminals'] if e['status'] == 'stage2_matched'
+            ]
+            stage2_info['failed'] = stage2_failures
+            stage2_info['elapsed_s'] = time.perf_counter() - t_s2
+            result.automation['timing_s']['stage2'] = stage2_info['elapsed_s']
+
+        result.automation['stage2_fallback'] = stage2_info
+
+        final_report = result.automation.get('stage1_terminal_report', {})
+        auto_confirm = bool(self.cfg.get_path('wire.auto.yolo_seg.auto_confirm_boundary', True))
+        yolo_auto_boundaries = {}
+        for entry in final_report.get('terminals', []):
+            if entry.get('status') not in ('stage1_matched', 'stage2_matched'):
+                continue
+            bxy = entry.get('boundary_xy')
+            inst_id = entry.get('instance_id')
+            tid = entry.get('terminal_id')
+            if bxy is None or not inst_id:
+                continue
+            matched_cand = next(
+                (
+                    c for c in result.candidates
+                    if c.get('instance_id') == inst_id
+                    and any(ev.get('id') == tid for ev in (c.get('terminal_model_evidence') or []))
+                ),
+                None,
+            )
+            if matched_cand is None:
+                inst_cands = [c for c in result.candidates if c.get('instance_id') == inst_id]
+                if inst_cands:
+                    closest = min(
+                        inst_cands,
+                        key=lambda c: float(np.linalg.norm(np.asarray(c['tip_xy'], float) - np.asarray(bxy, float))),
+                    )
+                    if float(np.linalg.norm(np.asarray(closest['tip_xy'], float) - np.asarray(bxy, float))) <= 12.0:
+                        matched_cand = closest
+            if matched_cand is not None:
+                yolo_auto_boundaries[matched_cand['id']] = list(bxy)
+                if auto_confirm:
+                    matched_cand['boundary_confirmation_source'] = 'yolo_auto'
+                    matched_cand['yolo_boundary_stage'] = entry['status']
+        result.automation['yolo_auto_boundaries'] = yolo_auto_boundaries
+
+        if bool(self.cfg.get_path('wire.auto.yolo_seg.keep_only_terminal_candidates', False)):
+            kept_cands = []
+            kept_regions = []
+            dropped_cands = []
+            for cand, reg in zip(result.candidates, result.end_regions):
+                if cand.get('terminal_model_evidence'):
+                    kept_cands.append(cand)
+                    kept_regions.append(reg)
+                else:
+                    dropped_cands.append(cand.get('id'))
+            result.candidates = kept_cands
+            result.end_regions = kept_regions
+            result.automation['filtered_geometry_only_candidates'] = dropped_cands
+
         result.elapsed_s = time.perf_counter() - start
         return result

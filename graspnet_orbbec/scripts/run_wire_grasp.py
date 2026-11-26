@@ -64,6 +64,7 @@ def parser():
         sub.add_argument('--boundary-point', nargs=2, type=float, action='append', default=[],
                          help='人工确认线身/金属交界，无需把线身掩码断口当作物理端点')
         sub.add_argument('--out', type=Path)
+        sub.add_argument('--quiet', action='store_true', help='仅输出保存路径与就绪候选摘要，不打印完整JSON')
         sub.add_argument('--seconds', type=float, default=0, help='预览定时退出，0为手动退出')
         sub.add_argument('--canvas', type=Path, help='保存识别窗口画布')
     pivot = commands.add_parser('fit-tcp', help='从多份真实停稳反馈报告拟合同一刚性测点的位置')
@@ -165,14 +166,28 @@ def main():
         from segmentation.wire import save_result
         result = AutomaticWireRecognizer(cfg).recognize(bridge.image)
         boundaries = dict(result.automation.get('terminal_boundary_suggestions', {}))
+        boundaries.update(dict(result.automation.get('yolo_auto_boundaries', {})))
         boundaries.update({name: [float(x), float(y)] for name, x, y in args.boundary})
         apply_grasp_policy(result, cfg, boundaries)
         for point in args.boundary_point:
             confirm_body_boundary(result, point, cfg)
         bridge.apply(result, cfg)
         out = args.out or ROOT/'output/wire_grasp'/datetime.now().strftime('recognition_%Y%m%d_%H%M%S_%f')
-        print(f'已保存：{save_result(result, out)}')
-        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        saved = save_result(result, out)
+        print(f'已保存：{saved}')
+        if args.quiet:
+            ready = [
+                {
+                    'candidate_id': p.get('candidate_id'),
+                    'status': p.get('status'),
+                    'grasp_base_m': p.get('grasp_base_m'),
+                    'readiness_blockers': p.get('readiness_blockers', []),
+                }
+                for p in result.grasp_plans
+            ]
+            print(json.dumps({'ready_plans': ready}, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
         return 0
     if args.boundary or args.boundary_point or args.out:
         raise ValueError('preview使用Shift+左键确认、S保存；--boundary/--out用于recognize')

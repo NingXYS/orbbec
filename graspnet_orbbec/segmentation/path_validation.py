@@ -305,16 +305,30 @@ def _execution_path_review(recognition, plan):
         reasons.append(PREFIX+'instance_evidence_missing')
     elif instances[0].get('instance_ambiguous') is not False or instances[0].get('ambiguity_reasons'):
         reasons.append(PREFIX+'instance_ambiguous')
+    policy = recognition.get('grasp_policy') or {}
+    automatic = recognition.get('automation') or {}
     boundary = plan.get('boundary_verification') or {}
-    if (boundary.get('source') != 'manual' or boundary.get('human_confirmed') is not True
-            or boundary.get('point_available') is not True):
+    manual_ok = (
+        boundary.get('source') == 'manual'
+        and boundary.get('human_confirmed') is True
+        and boundary.get('point_available') is True
+    )
+    yolo_auto_ok = (
+        automatic.get('method') == 'yolo_seg'
+        and policy.get('mask_origin') == 'yolo_seg'
+        and boundary.get('source') == 'yolo_auto'
+        and boundary.get('auto_confirmed') is True
+        and boundary.get('point_available') is True
+        and candidate.get('boundary_confirmation_source') == 'yolo_auto'
+        and candidate.get('yolo_boundary_stage') in ('stage1_matched', 'stage2_matched')
+        and bool(candidate.get('terminal_model_evidence'))
+    )
+    if not (manual_ok or yolo_auto_ok):
         reasons.append(PREFIX+'boundary_not_manually_verified')
     expected_source = candidate.get('boundary_confirmation_source') or (
         'model_prediction' if candidate.get('kind') == 'terminal_model_guided_boundary_path' else 'manual')
     if boundary.get('source') != expected_source:
         reasons.append(PREFIX+'boundary_source_mismatch')
-    policy = recognition.get('grasp_policy') or {}
-    automatic = recognition.get('automation') or {}
     if (automatic.get('method') == 'manual_prompts' or policy.get('mask_origin') == 'manual_prompts'
             or automatic.get('manual_prompts') is True):
         record = automatic.get('manual_mask_review') or {}
@@ -352,8 +366,12 @@ def _execution_path_review(recognition, plan):
             or digest != validation['evidence'].get('image_rgb_sha256')):
         reasons.append(PREFIX+'image_binding_missing_or_mismatch')
     stages = plan.get('verification_stages') or {}
+    stage_boundary_ok = (
+        (stages.get('human_confirmed') is True and stages.get('boundary_source') == 'manual')
+        or (yolo_auto_ok and stages.get('auto_confirmed') is True and stages.get('boundary_source') == 'yolo_auto')
+    )
     if (stages.get('instance_path_verified') is not True or stages.get('coordinate_calculation_succeeded') is not True
-            or stages.get('human_confirmed') is not True or stages.get('boundary_source') != 'manual'):
+            or not stage_boundary_ok):
         reasons.append(PREFIX+'verification_stages_incomplete')
     try:
         from arm.wire_geometry import grasp_transforms, pixels_on_plane, pixels_with_aligned_depth

@@ -129,6 +129,46 @@ def select_grasp_plan(recognition, candidate_id=None):
     return plan
 
 
+def select_best_auto_candidate(recognition):
+    """从识别结果中自动挑选最可靠的就绪候选（Stage1 优先于 Stage2，同级按端子置信度降序）。"""
+    plans = recognition.get('grasp_plans', [])
+    candidates = {c.get('id'): c for c in recognition.get('candidates', []) if c.get('id')}
+    ready = [
+        p for p in plans
+        if p.get('status') == TARGET_STATUS
+        and p.get('boundary_confirmed') is True
+        and not p.get('readiness_blockers')
+    ]
+    if not ready:
+        summary = [
+            f"{p.get('candidate_id')}:{p.get('status')}:{p.get('readiness_blockers', [])}"
+            for p in plans
+        ]
+        raise ValueError(f'没有可直接规划执行的就绪候选：{summary}')
+
+    stage_rank = {'stage1_matched': 0, 'stage2_matched': 1}
+
+    def _score(plan):
+        cand = candidates.get(plan.get('candidate_id'), {})
+        stage = cand.get('yolo_boundary_stage')
+        ev = cand.get('terminal_model_evidence') or []
+        conf = max((float(item.get('confidence', 0.0)) for item in ev), default=0.0)
+        return (stage_rank.get(stage, 2), -conf, str(plan.get('candidate_id', '')))
+
+    chosen_plan = min(ready, key=_score)
+    chosen_cand = candidates.get(chosen_plan.get('candidate_id'), {})
+    ev = chosen_cand.get('terminal_model_evidence') or []
+    conf = max((float(item.get('confidence', 0.0)) for item in ev), default=0.0)
+    meta = {
+        'candidate_id': chosen_plan.get('candidate_id'),
+        'stage': chosen_cand.get('yolo_boundary_stage'),
+        'terminal_confidence': conf,
+        'grasp_base_m': chosen_plan.get('grasp_base_m'),
+        'ready_count': len(ready),
+    }
+    return chosen_plan, chosen_cand, meta
+
+
 def build_motion_spec(recognition, candidate_id=None, *, frame_id='base_link',
                       tip_link='tcp_link', expected_parent_frame='link6',
                       allow_nominal_urdf_tool=False, binding_file=None):
@@ -275,3 +315,34 @@ def write_json_exclusive(path, value):
     with target.open('x') as output:
         json.dump(value, output, ensure_ascii=False, indent=2)
     return target
+
+
+def flip_parallel_jaw_stages_180(spec):
+    """平行夹爪绕接近轴Z旋转180°（保持中心、接近轴与夹角不变，避开joint6限位）。"""
+    import copy
+
+    stage_map = {s.get('name'): s for s in spec.get('stages', [])}
+    for req in ('pregrasp', 'grasp', 'lift'):
+        if req not in stage_map:
+            raise ValueError(f'缺少{req}阶段，无法执行平行夹爪180°对称翻转')
+
+    grasp_t = rigid_transform(stage_map['grasp']['T_base_flange'], 'T_base_flange_grasp')
+    center = _finite_vector(spec.get('grasp_center_base_m'), 3, 'grasp_center_base_m')
+    delta = center - grasp_t[:3, 3]
+    z_axis = grasp_t[:3, 2]
+    lateral = float(np.linalg.norm(delta - z_axis * float(delta @ z_axis)))
+    if lateral > 1e-4:
+        raise ValueError(f'工具中心偏离法兰Z轴{lateral*1000:.2f}mm，不允许180°对称翻转')
+
+    flipped = copy.deepcopy(spec)
+    rot_flip = np.diag([-1.0, -1.0, 1.0])
+    for stage in flipped['stages']:
+        if stage.get('name') in ('pregrasp', 'grasp', 'lift'):
+            t = rigid_transform(stage['T_base_flange'], f"{stage['name']}位姿")
+            t[:3, :3] = t[:3, :3] @ rot_flip
+            stage['T_base_flange'] = t.tolist()
+            stage['pose'] = transform_to_pose(t, f"{stage['name']}位姿")
+
+    closing = _finite_vector(flipped.get('grasp_closing_direction_base'), 3, 'grasp_closing_direction_base')
+    flipped['grasp_closing_direction_base'] = (-closing).tolist()
+    return flipped

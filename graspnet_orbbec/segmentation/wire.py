@@ -178,10 +178,59 @@ def _instance_geometry(mask, skeleton, path, crop):
             'tangent_window_px': step, 'roi_truncated': bool(truncated)}, reasons
 
 
-def _skeleton_path(mask: np.ndarray, local_extent=34):
+def prune_skeleton_spurs(skeleton: np.ndarray, max_spur_px: float = 0.0) -> np.ndarray:
+    """修剪平切/斜切端面产生的短Y形毛刺；保留真实交叉与长分支的fail-closed保护。"""
+    if not max_spur_px or max_spur_px <= 0:
+        return skeleton
+    skel = np.asarray(skeleton, dtype=bool).copy()
+    while True:
+        yx, graph = _skeleton_graph(skel)
+        if len(yx) < 8:
+            break
+        deg = np.array([len(n) for n in graph])
+        if not np.any(deg > 2):
+            break
+        twigs = []
+        for e in np.where(deg == 1)[0]:
+            path = [int(e)]
+            length = 0.0
+            cur, prev = int(e), -1
+            hit_branch = None
+            while length <= max_spur_px:
+                nbrs = [(n, w) for n, w in graph[cur] if n != prev]
+                if len(nbrs) != 1:
+                    break
+                nxt, w = nbrs[0]
+                length += w
+                if deg[nxt] > 2:
+                    hit_branch = nxt
+                    break
+                path.append(nxt)
+                prev, cur = cur, nxt
+            if hit_branch is not None and length <= max_spur_px:
+                twigs.append((length, path, hit_branch))
+        if not twigs:
+            break
+        by_node = {}
+        for t in twigs:
+            by_node.setdefault(t[2], []).append(t)
+        removed = False
+        for bnode, group in by_node.items():
+            group.sort(key=lambda t: t[0])
+            max_prune = len(group) if deg[bnode] > len(group) else len(group) - 1
+            for _, path, _ in group[:max_prune]:
+                for idx in path:
+                    skel[yx[idx][0], yx[idx][1]] = False
+                removed = True
+        if not removed:
+            break
+    return skel
+
+
+def _skeleton_path(mask: np.ndarray, local_extent=34, *, prune_spur_px: float = 0.0):
     from skimage.morphology import skeletonize
 
-    skeleton = skeletonize(mask)
+    skeleton = prune_skeleton_spurs(skeletonize(mask), prune_spur_px)
     yx, graph = _skeleton_graph(skeleton)
     if len(yx) < 8:
         return skeleton, np.empty((0, 2), dtype=int), ["掩码过小，无法估计线材端部"], []
@@ -244,7 +293,7 @@ def _skeleton_path(mask: np.ndarray, local_extent=34):
 
 def analyze_mask(image_bgr: np.ndarray, mask: np.ndarray, *, score: float = 0,
                  elapsed_s: float = 0, crop_xyxy=None, inset_px: float = 12,
-                 target: str = "线材") -> WireResult:
+                 target: str = "线材", prune_spur_px: float = 0.0) -> WireResult:
     """端部由掩码几何推断，不宣称识别了金属端子或可执行抓取。"""
     if mask.shape != image_bgr.shape[:2] or mask.ndim != 2:
         raise SegmentationError("掩码必须与原始RGB同尺寸")
@@ -264,7 +313,9 @@ def analyze_mask(image_bgr: np.ndarray, mask: np.ndarray, *, score: float = 0,
         warnings.append("掩码包含多段不连通前景，不能据此确认它们属于同一根线材")
     for component_id in range(1, count):
         component_mask = components == component_id
-        part_skeleton, path, part_warnings, local_paths = _skeleton_path(component_mask, 2 * inset_px + 10)
+        part_skeleton, path, part_warnings, local_paths = _skeleton_path(
+            component_mask, 2 * inset_px + 10, prune_spur_px=prune_spur_px
+        )
         skeleton |= part_skeleton
         warnings.extend(part_warnings)
         geometry, reasons = _instance_geometry(component_mask, part_skeleton, path, crop_xyxy)
@@ -286,7 +337,20 @@ def analyze_mask(image_bgr: np.ndarray, mask: np.ndarray, *, score: float = 0,
             for directed in (local_paths or [path, path[::-1]]):
                 tx, ty = directed[0]
                 # 画面/搜索裁剪边缘的截断不是物理端点，不能给出端部抓取候选。
-                if min(tx - x1, ty - y1, x2 - 1 - tx, y2 - 1 - ty) <= 4:
+                border_truncated = min(tx - x1, ty - y1, x2 - 1 - tx, y2 - 1 - ty) <= 4
+                if not border_truncated and prune_spur_px > 0:
+                    pad = int(min(24, max(4, np.ceil(prune_spur_px) + 4)))
+                    bx1, by1 = max(x1, int(tx) - pad), max(y1, int(ty) - pad)
+                    bx2, by2 = min(x2, int(tx) + pad + 1), min(y2, int(ty) + pad + 1)
+                    patch = component_mask[by1:by2, bx1:bx2]
+                    if patch.any() and (
+                        (bx1 == x1 and patch[:, 0].any())
+                        or (bx2 == x2 and patch[:, -1].any())
+                        or (by1 == y1 and patch[0, :].any())
+                        or (by2 == y2 and patch[-1, :].any())
+                    ):
+                        border_truncated = True
+                if border_truncated:
                     warnings.append(f"第{component_id}段有端点接近画面或裁剪边界，已排除截断端候选")
                     continue
                 distances = np.r_[0.0, np.linalg.norm(np.diff(directed, axis=0), axis=1).cumsum()]
@@ -364,7 +428,7 @@ def _same_wire_hypothesis(first, second):
     return True
 
 
-def analyze_instance_masks(image_bgr, masks, *, scores=None, crop_xyxy=None, inset_px=12):
+def analyze_instance_masks(image_bgr, masks, *, scores=None, crop_xyxy=None, inset_px=12, prune_spur_px: float = 0.0):
     """逐个分析SAM掩码，保留来源与分量；OR只作为显示层，不参与实例归属。"""
     h, w = image_bgr.shape[:2]
     crop = list(crop_xyxy or [0, 0, w, h])
@@ -378,7 +442,7 @@ def analyze_instance_masks(image_bgr, masks, *, scores=None, crop_xyxy=None, ins
     retained, duplicates = [], []
     for source_index in sorted(range(len(masks)), key=lambda i: -scores[i]):
         mask, score = masks[source_index], scores[source_index]
-        part = analyze_mask(image_bgr, mask, score=score, crop_xyxy=crop, inset_px=inset_px)
+        part = analyze_mask(image_bgr, mask, score=score, crop_xyxy=crop, inset_px=inset_px, prune_spur_px=prune_spur_px)
         result.mask |= part.mask
         same = next((entry for entry in retained if _same_wire_hypothesis(part, entry[0])), None)
         if same is not None:
