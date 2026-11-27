@@ -48,8 +48,11 @@ def helpers(bundle):
     return module
 
 
-def verify_pair_rgb_window(module, robot, frames, convention):
+def verify_pair_rgb_window(module, robot, frames, convention, *, half_window_s=0.5):
     """完整覆盖不变，仅用RGB接收时刻附近窗口判断图像位姿是否稳定。"""
+    half_window_s = float(half_window_s)
+    if not np.isfinite(half_window_s) or not 0.15 <= half_window_s <= 5.0:
+        raise ValueError(f'静止窗口半宽无效: {half_window_s}')
     samples = robot.get('samples', [])
     if robot.get('status') != 'passed' or len(samples) < 10:
         raise ValueError('缺少有效完整机器人反馈')
@@ -72,12 +75,12 @@ def verify_pair_rgb_window(module, robot, frames, convention):
             'nearest_index': int(np.argmin(np.abs(stamps - stamp))),
         }
     image_times = [item['host_receive_s'] for item in streams.values()]
-    if stamps[0] > min(image_times) - 0.5 or stamps[-1] < max(image_times) + 0.5:
-        raise ValueError('未覆盖图像接收前后各0.5秒')
+    if stamps[0] > min(image_times) - half_window_s or stamps[-1] < max(image_times) + half_window_s:
+        raise ValueError(f'未覆盖图像接收前后各{half_window_s:g}秒')
     if np.max(np.diff(stamps)) > 0.020:
         raise ValueError('监听期间完整位姿存在超过20ms的缺口')
     rgb_time = streams['rgb']['host_receive_s']
-    local_indices = np.flatnonzero(np.abs(stamps - rgb_time) <= 0.5)
+    local_indices = np.flatnonzero(np.abs(stamps - rgb_time) <= half_window_s)
     transforms = [module.pose_to_base_gripper(samples[i]['pose_m_rad'], convention)
                   for i in local_indices]
     if len(transforms) < 10:
@@ -97,7 +100,7 @@ def verify_pair_rgb_window(module, robot, frames, convention):
         'stationary_threshold_m': 0.0005, 'stationary_threshold_deg': 0.1,
         'complete_pose_count': len(samples), 'hardware_sync_verified': False,
         'exposure_pose_verified': False,
-        'stability_scope': 'rgb_receive_plus_minus_0.5s',
+        'stability_scope': f'rgb_receive_plus_minus_{half_window_s:g}s',
         'whole_window_translation_max_change_m': whole_translation,
         'whole_window_rotation_max_change_deg': whole_rotation,
         'interpretation': '完整反馈覆盖；RGB接收附近稳定；全程抖动只记录，不挪作曝光位姿。',
@@ -120,6 +123,11 @@ def verify_snapshot(bundle, output):
         raise ValueError('机器人反馈与冻结的固件/SDK/只读合同不一致')
     module = helpers(bundle)
     frames = read_json(output/'capture/frames.json')
+    if robot.get('capture_mode') == 'fast_ring_buffer':
+        half_window_s = float(robot.get('stationary_window_s', 0.0))
+        if not np.isfinite(half_window_s) or half_window_s < 0.15:
+            raise ValueError(f'快速采图静止窗口半宽无效: {half_window_s}')
+        return verify_pair_rgb_window(module, robot, frames, expected, half_window_s=half_window_s)
     try:
         return module.verify_pair(robot, frames, expected)
     except ValueError as exc:
@@ -128,27 +136,90 @@ def verify_snapshot(bundle, output):
         return verify_pair_rgb_window(module, robot, frames, expected)
 
 
-def capture_snapshot(bundle, output):
+def daemons_ready_for_bundle(bundle):
+    """检查常驻相机与 CAN 环形缓冲守护是否均已就绪且匹配当前标定绑定。"""
+    from common import daemon_ipc
+
+    if daemon_ipc.daemons_disabled():
+        return False
+    if getattr(bundle, 'localization_mode', 'board_plane') != 'sdk_sw_aligned_depth':
+        return False
+    cam_sock = daemon_ipc.sock_path('ORBBEC_CAMERA_DAEMON_SOCK', daemon_ipc.CAMERA_SOCK)
+    can_sock = daemon_ipc.sock_path('ORBBEC_CAN_DAEMON_SOCK', daemon_ipc.CAN_SOCK)
+    return (
+        daemon_ipc.healthy(cam_sock, serial=bundle.settings['camera_serial'])
+        and daemon_ipc.healthy(can_sock, channel=bundle.settings['channel'])
+    )
+
+
+def _capture_via_daemons(bundle, output: Path):
+    from common import daemon_ipc
+
+    cam_sock = daemon_ipc.sock_path('ORBBEC_CAMERA_DAEMON_SOCK', daemon_ipc.CAMERA_SOCK)
+    can_sock = daemon_ipc.sock_path('ORBBEC_CAN_DAEMON_SOCK', daemon_ipc.CAN_SOCK)
+
+    wait_res = daemon_ipc.request(
+        can_sock,
+        {'cmd': 'wait_stationary', 'window_s': 0.25, 'timeout_s': 5.0},
+        timeout=8.0,
+    )
+    if not wait_res.get('ok'):
+        raise ValueError(wait_res.get('error') or 'CAN 守护等待停稳失败')
+
+    snap_res = daemon_ipc.request(
+        cam_sock,
+        {'cmd': 'snapshot', 'output_dir': str(output / 'capture')},
+        timeout=8.0,
+    )
+    if not snap_res.get('ok'):
+        raise ValueError(snap_res.get('error') or '相机守护抓拍失败')
+
+    t_rgb = float(snap_res['rgb_host_receive_s'])
+    t_depth = float(snap_res['depth_host_receive_s'])
+    exp_res = daemon_ipc.request(
+        can_sock,
+        {
+            'cmd': 'export_window',
+            'min_image_s': min(t_rgb, t_depth),
+            'max_image_s': max(t_rgb, t_depth),
+            'pre_s': 0.25,
+            'post_s': 0.22,
+            'stationary_window_s': 0.20,
+            'output_path': str(output / 'robot.json'),
+        },
+        timeout=6.0,
+    )
+    if not exp_res.get('ok'):
+        raise ValueError(exp_res.get('error') or 'CAN 守护导出窗口反馈失败')
+
+
+def capture_snapshot(bundle, output, *, use_daemons=True):
     module = helpers(bundle)
     channel = bundle.settings['channel']
     module.require_can_interface(channel)
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     receiver = None
+    backend = 'cold_subprocess'
     try:
-        with (output/'robot.log').open('w') as robot_log, (output/'camera.log').open('w') as camera_log:
-            receiver = subprocess.Popen([
-                str(bundle.root/'scripts/robot-python'), str(bundle.root/'tools/check_flange_feedback.py'),
-                '--channel', channel, '--firmware-report', str(bundle.root/bundle.settings['firmware_report']),
-                '--seconds', '4', '--output', str(output/'robot.json')],
-                stdout=robot_log, stderr=subprocess.STDOUT, cwd=output)
-            subprocess.run(camera_capture_command(bundle, output/'capture'),
-                           stdout=camera_log, stderr=subprocess.STDOUT, check=True, timeout=25, cwd=output)
-            if receiver.wait(timeout=12) != 0:
-                raise ValueError('被动反馈检查失败，查看robot.log')
+        if use_daemons and daemons_ready_for_bundle(bundle):
+            _capture_via_daemons(bundle, output)
+            backend = 'fast_daemons'
+        else:
+            with (output/'robot.log').open('w') as robot_log, (output/'camera.log').open('w') as camera_log:
+                receiver = subprocess.Popen([
+                    str(bundle.root/'scripts/robot-python'), str(bundle.root/'tools/check_flange_feedback.py'),
+                    '--channel', channel, '--firmware-report', str(bundle.root/bundle.settings['firmware_report']),
+                    '--seconds', '4', '--output', str(output/'robot.json')],
+                    stdout=robot_log, stderr=subprocess.STDOUT, cwd=output)
+                subprocess.run(camera_capture_command(bundle, output/'capture'),
+                               stdout=camera_log, stderr=subprocess.STDOUT, check=True, timeout=25, cwd=output)
+                if receiver.wait(timeout=12) != 0:
+                    raise ValueError('被动反馈检查失败，查看robot.log')
         verified = verify_snapshot(bundle, output)
         pair = {'status': 'paired_stationary', 'data_origin': 'physical_camera',
                 'capture_schema_version': 2, 'capture_kind': 'single_stationary_snapshot',
+                'capture_backend': backend,
                 'calibration_sha256': bundle.settings['sha256'],
                 'image_sha256': sha256(output/'capture/rgb.png'),
                 'T_base_flange': flange_transform(verified['robot_pose']).tolist(),

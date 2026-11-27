@@ -432,6 +432,7 @@ class ProcessManager:
         project_root: Path,
         *,
         enable_ros_bridge: bool = True,
+        enable_vision_daemons: bool = True,
         on_artifacts_changed: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.project_root = Path(project_root).resolve()
@@ -441,6 +442,8 @@ class ProcessManager:
         self.official_ws = self.repo_root / "agilex_official_ws"
         self.use_rviz_supported = check_rviz_launch_arg_supported(self.repo_root)
         self._enable_ros_bridge = enable_ros_bridge
+        self._enable_vision_daemons = enable_vision_daemons
+        self._vision_daemon_procs: Dict[str, subprocess.Popen[Any]] = {}
         self._on_artifacts_changed = on_artifacts_changed
 
         self.bus = EventBus()
@@ -511,9 +514,13 @@ class ProcessManager:
             bridge_mgr.start()
             self._bg_threads.append(bridge_mgr)
 
+        if self._enable_vision_daemons:
+            self._start_vision_daemons()
+
     def shutdown(self) -> None:
         self._stop_event.set()
         self.cancel_task()
+        self._stop_vision_daemons()
         self._stop_ros_bridge()
         # Do NOT leave orphan managed driver when web server stops only if requested;
         # safely stop managed driver so no background process leaks.
@@ -521,6 +528,131 @@ class ProcessManager:
             proc = self._driver_proc
         if proc is not None and proc.poll() is None:
             _terminate_process_group(proc, sigint_timeout=10.0, sigterm_timeout=3.0, cleanup_descendants=True)
+
+    def _start_vision_daemons(self) -> None:
+        self._ensure_vision_daemons_started()
+
+    def _ensure_vision_daemons_started(self) -> None:
+        from common import daemon_ipc
+
+        if daemon_ipc.daemons_disabled():
+            return
+        log_dir = self.project_root / "output" / "daemon_logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        conda_py = self.project_root / ".conda" / "bin" / "python"
+
+        def _spawn(name: str, sock: str, cmd: List[str], env: Dict[str, str]) -> None:
+            existing = self._vision_daemon_procs.get(name)
+            if existing is not None and existing.poll() is None:
+                return
+            if daemon_ipc.healthy(sock):
+                return
+            try:
+                log_f = (log_dir / f"{name}.log").open("a", encoding="utf-8")
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(self.project_root),
+                    env=env,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                log_f.close()
+                self._vision_daemon_procs[name] = proc
+                self.append_log("system", f"已启动常驻视觉服务 [{name}] (PID={proc.pid})")
+            except Exception as exc:
+                self.append_log("system", f"启动常驻视觉服务 [{name}] 失败: {exc}")
+
+        yolo_env = build_clean_subprocess_env(strip_conda=False)
+        yolo_env["PYTHONNOUSERSITE"] = "1"
+        yolo_env["PYTHONPATH"] = str(self.project_root)
+        torch_lib = str(self.project_root / ".conda" / "lib" / "python3.10" / "site-packages" / "torch" / "lib")
+        prev_ld = yolo_env.get("LD_LIBRARY_PATH", "")
+        yolo_env["LD_LIBRARY_PATH"] = f"{torch_lib}:{prev_ld}" if prev_ld else torch_lib
+
+        yolo_sock = daemon_ipc.sock_path("ORBBEC_YOLO_DAEMON_SOCK", daemon_ipc.YOLO_SOCK)
+        if conda_py.is_file():
+            _spawn(
+                "yolo_daemon",
+                yolo_sock,
+                [
+                    str(conda_py),
+                    str(self.project_root / "segmentation" / "yolo_daemon.py"),
+                    "--config",
+                    str(self.project_root / "configs" / "gemini305_yolo_seg.yaml"),
+                    "--socket",
+                    yolo_sock,
+                ],
+                yolo_env,
+            )
+
+        clean_env = build_clean_subprocess_env(strip_conda=True)
+        clean_env.pop("PYTHONNOUSERSITE", None)
+
+        binding_path = self.project_root / "configs" / "wire_handeye_00R6.json"
+        if binding_path.is_file():
+            try:
+                b = json.loads(binding_path.read_text(encoding="utf-8"))
+                serial = str(b.get("camera_serial", ""))
+                channel = str(b.get("channel", "can0"))
+                he_root = Path(b["handeye_root"])
+                if not he_root.is_absolute():
+                    he_root = (binding_path.parent.parent / he_root).resolve()
+                fw_report = he_root / b["firmware_report"]
+                v2_py = Path(os.environ.get("ORBBEC_V2_PYTHON") or "/home/ning/Yolo/.venv/bin/python")
+                cam_sock = daemon_ipc.sock_path("ORBBEC_CAMERA_DAEMON_SOCK", daemon_ipc.CAMERA_SOCK)
+                if serial and v2_py.is_file() and Path("/dev/bus/usb").exists():
+                    _spawn(
+                        "camera_daemon",
+                        cam_sock,
+                        [
+                            str(v2_py),
+                            str(self.project_root / "arm" / "camera_daemon.py"),
+                            "--serial",
+                            serial,
+                            "--socket",
+                            cam_sock,
+                        ],
+                        clean_env,
+                    )
+                robot_py = he_root / "scripts" / "robot-python"
+                can0 = self.get_can0_status()
+                can_sock = daemon_ipc.sock_path("ORBBEC_CAN_DAEMON_SOCK", daemon_ipc.CAN_SOCK)
+                if can0.get("up") and robot_py.is_file() and fw_report.is_file():
+                    _spawn(
+                        "can_feedback_daemon",
+                        can_sock,
+                        [
+                            str(robot_py),
+                            str(self.project_root / "arm" / "can_feedback_daemon.py"),
+                            "--channel",
+                            channel,
+                            "--handeye-root",
+                            str(he_root),
+                            "--firmware-report",
+                            str(fw_report),
+                            "--socket",
+                            can_sock,
+                        ],
+                        clean_env,
+                    )
+            except Exception as exc:
+                self.append_log("system", f"解析标定绑定启动视觉守护失败: {exc}")
+
+    def _stop_vision_daemons(self) -> None:
+        for name, proc in list(self._vision_daemon_procs.items()):
+            if proc.poll() is None:
+                _terminate_process_group(proc, sigint_timeout=2.0, sigterm_timeout=1.5)
+            self._vision_daemon_procs.pop(name, None)
+
+    def get_vision_daemons_status(self) -> Dict[str, Any]:
+        from common import daemon_ipc
+
+        return {
+            "yolo_daemon": daemon_ipc.healthy(daemon_ipc.sock_path("ORBBEC_YOLO_DAEMON_SOCK", daemon_ipc.YOLO_SOCK)),
+            "camera_daemon": daemon_ipc.healthy(daemon_ipc.sock_path("ORBBEC_CAMERA_DAEMON_SOCK", daemon_ipc.CAMERA_SOCK)),
+            "can_feedback_daemon": daemon_ipc.healthy(daemon_ipc.sock_path("ORBBEC_CAN_DAEMON_SOCK", daemon_ipc.CAN_SOCK)),
+        }
 
     # ── Logging ──────────────────────────────────────────────────────────
 
@@ -966,12 +1098,15 @@ class ProcessManager:
             can0 = inspect_can0()
             with self._can_lock:
                 self._can0 = can0
+            if self._enable_vision_daemons:
+                self._ensure_vision_daemons_started()
             self.bus.publish(
                 "telemetry",
                 {
                     "telemetry": self.get_telemetry(),
                     "can0": can0,
                     "driver": self.get_driver_status(),
+                    "vision_daemons": self.get_vision_daemons_status(),
                 },
             )
             self._stop_event.wait(2.0)

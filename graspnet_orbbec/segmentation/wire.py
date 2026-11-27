@@ -150,8 +150,11 @@ def _instance_geometry(mask, skeleton, path, crop):
     p95 = float(np.percentile(widths, 95)) if len(widths) else 0.0
     turns = np.array([], float)
     step = 8
-    if len(path) > 2*step:
-        a, b = path[step:-step]-path[:-2*step], path[2*step:]-path[step:-step]
+    # 长线两端各 12px 的端面/孔洞毛刺不参与切线突变判定。
+    trim = 12 if len(path) >= 64 else 0
+    interior = path[trim:len(path)-trim] if trim else path
+    if len(interior) > 2*step:
+        a, b = interior[step:-step]-interior[:-2*step], interior[2*step:]-interior[step:-step]
         norms = np.linalg.norm(a, axis=1)*np.linalg.norm(b, axis=1)
         good = norms > 0
         turns = np.degrees(np.arccos(np.clip((a[good]*b[good]).sum(1)/norms[good], -1, 1)))
@@ -230,7 +233,18 @@ def prune_skeleton_spurs(skeleton: np.ndarray, max_spur_px: float = 0.0) -> np.n
 def _skeleton_path(mask: np.ndarray, local_extent=34, *, prune_spur_px: float = 0.0):
     from skimage.morphology import skeletonize
 
-    skeleton = prune_skeleton_spurs(skeletonize(mask), prune_spur_px)
+    ys0, xs0 = np.nonzero(mask)
+    if len(xs0) == 0:
+        return np.zeros(mask.shape, bool), np.empty((0, 2), dtype=int), ["掩码过小，无法估计线材端部"], []
+    # 只在紧致外接框内骨架化（补 2px 空白，边界行为与整图一致），再写回整图坐标。
+    oy, ox = int(ys0.min()) - 2, int(xs0.min()) - 2
+    sub = np.pad(mask[ys0.min():ys0.max() + 1, xs0.min():xs0.max() + 1].astype(bool), 2, constant_values=False)
+    sub_skel = prune_skeleton_spurs(skeletonize(sub), prune_spur_px)
+    skeleton = np.zeros(mask.shape, bool)
+    sy, sx = np.nonzero(sub_skel)
+    gy, gx = sy + oy, sx + ox
+    keep = (gy >= 0) & (gy < mask.shape[0]) & (gx >= 0) & (gx < mask.shape[1])
+    skeleton[gy[keep], gx[keep]] = True
     yx, graph = _skeleton_graph(skeleton)
     if len(yx) < 8:
         return skeleton, np.empty((0, 2), dtype=int), ["掩码过小，无法估计线材端部"], []

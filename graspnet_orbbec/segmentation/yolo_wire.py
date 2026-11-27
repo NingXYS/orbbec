@@ -65,10 +65,13 @@ def filter_and_split_predictions(
     terminal_nms_iou = float(cfg.get_path("wire.auto.yolo_seg.terminal_nms_iou", 0.50))
     terminal_mask_nms_iou = float(cfg.get_path("wire.auto.yolo_seg.terminal_mask_nms_iou", 0.40))
     terminal_label = cfg.get_path("wire.auto.terminal_label", "线材金属端子")
+    wire_nms_iou = float(cfg.get_path("wire.auto.yolo_seg.wire_mask_nms_iou", 0.45))
+    wire_nms_contain = float(cfg.get_path("wire.auto.yolo_seg.wire_mask_nms_containment", 0.70))
 
     terminal_candidates = []
     wire_masks = []
     wire_scores = []
+    wire_meta = []  # (y0, y1, x0, x1, area) 用于线身 Mask-NMS 快速剔除
 
     for idx in np.argsort(-confs):
         conf = float(confs[idx])
@@ -92,10 +95,30 @@ def filter_and_split_predictions(
                 continue
             terminal_candidates.append((box, conf, cls, mask, names[cls] if isinstance(names, (dict, list)) else str(cls)))
         elif cls in wire_class_ids:
-            if conf < wire_conf or int(mask.sum()) < 12:
+            area = int(mask.sum())
+            if conf < wire_conf or area < 12:
+                continue
+            ys, xs = np.where(mask)
+            y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+            duplicate = False
+            for (ky0, ky1, kx0, kx1, karea), kept in zip(wire_meta, wire_masks):
+                if y1 <= ky0 or ky1 <= y0 or x1 <= kx0 or kx1 <= x0:
+                    continue
+                iy0, iy1, ix0, ix1 = max(y0, ky0), min(y1, ky1), max(x0, kx0), min(x1, kx1)
+                inter = int(np.logical_and(mask[iy0:iy1, ix0:ix1], kept[iy0:iy1, ix0:ix1]).sum())
+                if inter == 0:
+                    continue
+                iou = inter / float(area + karea - inter)
+                contain = inter / float(min(area, karea))
+                # 平行双线交集接近 0，不会被误删；重复/被包含的半截碎片被去除。
+                if iou >= wire_nms_iou or contain >= wire_nms_contain:
+                    duplicate = True
+                    break
+            if duplicate:
                 continue
             wire_masks.append(mask.copy())
             wire_scores.append(conf)
+            wire_meta.append((y0, y1, x0, x1, area))
 
     detections = []
     terminal_masks = []
@@ -178,7 +201,13 @@ def _local_pca_axis(mask: np.ndarray, center_xy: np.ndarray, radius_px: float = 
 
 def _merged_skeleton_is_simple(merged: np.ndarray, max_spur_px: float = 20.0) -> bool:
     """检查合并后掩码的骨架是否为无交叉的单一曲线（允许 <= max_spur_px 的端面毛刺）。"""
-    skel = prune_skeleton_spurs(skeletonize(merged), max_spur_px)
+    ys, xs = np.where(merged)
+    if len(xs) == 0:
+        return False
+    # 仅对紧致外接框做骨架化（四周补 2px 空白，边界行为与整图一致）。
+    y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+    sub = np.pad(merged[y0:y1, x0:x1], 2, constant_values=False)
+    skel = prune_skeleton_spurs(skeletonize(sub), max_spur_px)
     yx, graph = _skeleton_graph(skel)
     if len(yx) < 8:
         return False
@@ -571,6 +600,128 @@ def trace_wire_from_terminal(
     }
 
 
+def bridge_wire_to_terminal(
+    image_bgr: np.ndarray,
+    terminal_mask: np.ndarray,
+    wire_masks: list[np.ndarray],
+    *,
+    exclude_mask: np.ndarray | None = None,
+    cfg: Config | None = None,
+):
+    """第二级(a)：YOLO 已分出线身但末端距端子约 1cm 未接触时，沿端子主轴桥接局部暗线。
+
+    仅在同轴、有暗线像素证据、桥接后骨架仍为无分叉单曲线时成功；否则 fail-closed。
+    """
+    cfg = cfg if cfg is not None else Config()
+    base = "wire.auto.yolo_seg.gap_bridge."
+    max_gap = float(cfg.get_path(base + "max_wire_endpoint_gap_px", 70.0))
+    max_angle = float(cfg.get_path(base + "max_axis_angle_deg", 40.0))
+    probe_min = float(cfg.get_path(base + "probe_min_dist_px", 4))
+    probe_hw = int(cfg.get_path(base + "probe_half_width_px", 6))
+    min_bh = float(cfg.get_path(base + "min_blackhat", 35.0))
+    min_frac = float(cfg.get_path(base + "min_dark_fraction", 0.55))
+    bridge_w = int(cfg.get_path(base + "bridge_width_px", 6))
+    prune_spur_px = float(cfg.get_path("wire.auto.yolo_seg.prune_spur_px", 20.0))
+    lateral_max = 28.0
+
+    h, w = image_bgr.shape[:2]
+    if terminal_mask.shape != (h, w) or int(terminal_mask.sum()) < 6 or not wire_masks:
+        return {"ok": False, "reason": "bridge_invalid_input"}
+
+    axis, _, end_neg, end_pos = _terminal_ends(terminal_mask)
+    ty, tx = np.where(terminal_mask)
+    pad = int(max_gap) + 40
+    rx1, ry1 = max(0, int(tx.min()) - pad), max(0, int(ty.min()) - pad)
+    rx2, ry2 = min(w, int(tx.max()) + pad + 1), min(h, int(ty.max()) + pad + 1)
+    gray = cv2.cvtColor(image_bgr[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2GRAY)
+    bh = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
+    forbid = cv2.dilate(terminal_mask[ry1:ry2, rx1:rx2].astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    ex_roi = None
+    if exclude_mask is not None and np.any(exclude_mask):
+        ex_roi = exclude_mask[ry1:ry2, rx1:rx2]
+        forbid |= cv2.dilate(ex_roi.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    rh, rw = gray.shape
+
+    candidates = []
+    for end_pt, dvec in ((end_neg, -axis), (end_pos, axis)):
+        for widx, wmask in enumerate(wire_masks):
+            wys, wxs = np.where(wmask[ry1:ry2, rx1:rx2])
+            if len(wxs) == 0:
+                continue
+            pts = np.column_stack([wxs + rx1, wys + ry1]).astype(float)
+            rel = pts - end_pt
+            proj = rel @ dvec
+            lateral = np.abs(rel[:, 0] * dvec[1] - rel[:, 1] * dvec[0])
+            ok = (proj > 0) & (proj <= max_gap) & (lateral <= lateral_max)
+            if not ok.any():
+                continue
+            cand_pts = pts[ok]
+            dist = np.linalg.norm(cand_pts - end_pt, axis=1)
+            wire_pt = cand_pts[int(dist.argmin())]
+            gap_len = float(dist.min())
+            if gap_len < 1.0:
+                continue
+            gap_vec = (wire_pt - end_pt) / gap_len
+            if np.degrees(np.arccos(np.clip(float(gap_vec @ dvec), -1, 1))) > max_angle:
+                continue
+            w_axis = _local_pca_axis(wmask, wire_pt, radius_px=40.0)
+            if w_axis is None:
+                continue
+            if np.degrees(np.arccos(np.clip(abs(float(w_axis @ dvec)), 0, 1))) > max_angle:
+                continue
+            # 暗线像素证据
+            vals = []
+            n_steps = max(2, int((gap_len - probe_min) / 2))
+            for k in range(n_steps + 1):
+                p = end_pt + gap_vec * (probe_min + (gap_len - probe_min) * k / n_steps)
+                cx, cy = int(round(p[0] - rx1)), int(round(p[1] - ry1))
+                if not (0 <= cx < rw and 0 <= cy < rh):
+                    continue
+                py1, py2, px1, px2 = max(0, cy - probe_hw), min(rh, cy + probe_hw + 1), max(0, cx - probe_hw), min(rw, cx + probe_hw + 1)
+                patch, okp = bh[py1:py2, px1:px2], ~forbid[py1:py2, px1:px2]
+                vals.append(float(patch[okp].max()) if okp.any() else 0.0)
+            if len(vals) < 3:
+                continue
+            frac = float(np.mean(np.asarray(vals) >= min_bh))
+            if frac < min_frac or float(np.median(vals)) < min_bh:
+                continue
+            # 桥接线段不得穿过其他端子
+            if ex_roi is not None:
+                seg = np.zeros((rh, rw), np.uint8)
+                cv2.line(seg, (int(round(end_pt[0] - rx1)), int(round(end_pt[1] - ry1))),
+                         (int(round(wire_pt[0] - rx1)), int(round(wire_pt[1] - ry1))), 1, 1)
+                if np.any(seg.astype(bool) & ex_roi):
+                    continue
+            candidates.append((gap_len, widx, end_pt, wire_pt))
+
+    if not candidates:
+        return {"ok": False, "reason": "bridge_no_aligned_dark_gap"}
+    candidates.sort(key=lambda c: c[0])
+    if len(candidates) > 1 and candidates[0][1] != candidates[1][1] and candidates[1][0] - candidates[0][0] < 8.0:
+        return {"ok": False, "reason": "bridge_ambiguous_wire"}
+    gap_len, widx, end_pt, wire_pt = candidates[0]
+
+    corridor = np.zeros((h, w), np.uint8)
+    cv2.line(corridor, tuple(np.rint(end_pt).astype(int)), tuple(np.rint(wire_pt).astype(int)), 1, max(1, bridge_w))
+    corridor = corridor.astype(bool)
+    corridor &= ~(cv2.dilate(terminal_mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+    if exclude_mask is not None:
+        corridor &= ~exclude_mask
+    merged = np.logical_or(wire_masks[widx], corridor)
+    if not _merged_skeleton_is_simple(merged, max_spur_px=prune_spur_px):
+        return {"ok": False, "reason": "bridge_creates_fork"}
+    return {
+        "ok": True,
+        "wire_index": int(widx),
+        "mask": merged,
+        "method": "gap_bridge",
+        "gap_px": gap_len,
+        "end_xy": end_pt.tolist(),
+        "wire_pt_xy": wire_pt.tolist(),
+        "reason": None,
+    }
+
+
 def evaluate_stage1_terminals(
     result,
     wire_union_mask: np.ndarray,
@@ -691,12 +842,18 @@ def predict_yolo_wire_terminal(model, image: np.ndarray, cfg: Config | None = No
         device = "0" if torch.cuda.is_available() else "cpu"
 
     t0 = time.perf_counter()
+    use_half = (
+        bool(cfg.get_path("wire.auto.yolo_seg.half", True))
+        and str(device) != "cpu"
+        and torch.cuda.is_available()
+    )
     pred = model.predict(
         image,
         conf=raw_conf,
         iou=raw_iou,
         imgsz=imgsz,
         device=device,
+        half=use_half,
         retina_masks=True,
         verbose=False,
     )[0]
@@ -712,6 +869,7 @@ def predict_yolo_wire_terminal(model, image: np.ndarray, cfg: Config | None = No
             "wire_union_mask": blank,
             "stats": {
                 "infer_s": infer_s,
+                "half": use_half,
                 "raw_detections": 0,
                 "merge": {"input_fragments": 0, "output_instances": 0, "merged_count": 0},
             },
@@ -771,6 +929,7 @@ def predict_yolo_wire_terminal(model, image: np.ndarray, cfg: Config | None = No
         "wire_union_mask": wire_union_mask,
         "stats": {
             "infer_s": infer_s,
+            "half": use_half,
             "raw_detections": int(len(boxes)),
             "raw_wire_masks": len(raw_wire_masks),
             "cleaned_wire_components": len(cleaned_masks),

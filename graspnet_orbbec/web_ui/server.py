@@ -123,6 +123,7 @@ def create_app(
     *,
     project_root: Optional[Path] = None,
     enable_ros_bridge: bool = True,
+    enable_vision_daemons: bool = True,
     start_background_threads: bool = True,
     bind_host: str = DEFAULT_HOST,
     bind_port: int = DEFAULT_PORT,
@@ -130,7 +131,11 @@ def create_app(
     root = Path(project_root or Path(__file__).resolve().parents[1]).resolve()
     static_dir = root / "web_ui" / "static"
     vision = VisionIO(root)
-    proc_mgr = ProcessManager(root, enable_ros_bridge=enable_ros_bridge)
+    proc_mgr = ProcessManager(
+        root,
+        enable_ros_bridge=enable_ros_bridge,
+        enable_vision_daemons=enable_vision_daemons,
+    )
 
     def _build_full_status() -> Dict[str, Any]:
         return {
@@ -139,6 +144,7 @@ def create_app(
             "telemetry": proc_mgr.get_telemetry(),
             "task": proc_mgr.get_task_state(),
             "poses": vision.get_poses_summary(),
+            "vision_daemons": proc_mgr.get_vision_daemons_status(),
             "safety": {
                 "bind_host": bind_host,
                 "bind_port": bind_port,
@@ -907,6 +913,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default=DEFAULT_HOST, help=f"监听地址（默认仅本机 {DEFAULT_HOST}）")
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"监听端口（默认 {DEFAULT_PORT}）")
     p.add_argument("--no-ros-bridge", action="store_true", help="禁用系统 ROS 2 桥接子进程（纯离线查看模式）")
+    p.add_argument("--no-vision-daemons", action="store_true", help="禁用常驻视觉守护自动拉起")
     return p
 
 
@@ -920,6 +927,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     app = create_app(
         enable_ros_bridge=not args.no_ros_bridge,
+        enable_vision_daemons=not args.no_vision_daemons,
         bind_host=args.host,
         bind_port=args.port,
     )

@@ -60,29 +60,33 @@ wire:
       max_gap_px: 10
       endpoint_zone_px: 40
       max_axis_angle_deg: 40
+      tangent_window_px: 24
       min_aspect_ratio: 1.5
       min_score: 0.55
       ambiguity_margin: 0.15
     terminal_auto_boundary: true
     yolo_seg:
-      weights: /home/ning/Yolo/runs/segment/wire_terminal_v1/weights/best.pt
+      weights: /home/ning/Yolo/runs/segment/wire_terminal_v2/weights/best.pt
       imgsz: 1280
-      raw_conf: 0.15
+      raw_conf: 0.40
       raw_iou: 0.90
       wire_class_ids: [0]
       terminal_class_ids: [1]
-      wire_conf: 0.15
+      wire_conf: 0.45
       terminal_conf: 0.45
       terminal_nms_iou: 0.50
       terminal_mask_nms_iou: 0.40
+      wire_mask_nms_iou: 0.45
+      wire_mask_nms_containment: 0.70
+      half: true
       subtract_terminals: true
-      min_wire_component_area: 100
+      min_wire_component_area: 250
       prune_spur_px: 20.0
       keep_only_terminal_candidates: true
       auto_confirm_boundary: true
       merge_containment_thresh: 0.75
-      merge_overlap_ratio: 0.18
-      merge_overlap_px: 120
+      merge_overlap_ratio: 0.08
+      merge_overlap_px: 15
       merge_max_angle_deg: 30.0
       stage1_contact_gap_px: 10
       min_inward_px: 30
@@ -96,3 +100,13 @@ wire:
         min_trace_length_px: 45.0
         min_wire_width_px: 2.5
         max_wire_width_px: 22.0
+      gap_bridge:
+        enabled: true
+        probe_min_dist_px: 4
+        probe_max_dist_px: 65
+        probe_half_width_px: 6
+        min_blackhat: 35.0
+        min_dark_fraction: 0.55
+        max_wire_endpoint_gap_px: 70.0
+        max_axis_angle_deg: 40.0
+        bridge_width_px: 6

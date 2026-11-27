@@ -8,16 +8,12 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
-import cv2
-import numpy as np
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from arm.handeye_bridge import (HandeyeBundle, WireHandeyeBridge, read_json,
-                                save_fixed_base_plane)
-from arm.wire_geometry import board_plane, fit_pivot, flange_transform
-from common.config import load_config
+from common import daemon_ipc
+
+HandeyeBundle = None
 
 
 def parser():
@@ -41,6 +37,7 @@ def parser():
                          help='多帧采集前确认机器人、相机、桌面和线材保持静止')
     capture.add_argument('--scene-roi', nargs=4, type=int, metavar=('X1', 'Y1', 'X2', 'Y2'),
                          help='可见静止检查区域，需覆盖目标线材和固定背景，默认整幅RGB')
+    capture.add_argument('--no-daemon', action='store_true', help='禁用常驻视觉守护，强制冷启采图')
     sequence = commands.add_parser('verify-sequence', help='只读复核已有多帧manifest，不打开设备')
     sequence.add_argument('--snapshot', type=Path, required=True)
     sequence.add_argument('--allow-simulated', action='store_true', help='仅用于明确标记的离线测试序列')
@@ -67,15 +64,71 @@ def parser():
         sub.add_argument('--quiet', action='store_true', help='仅输出保存路径与就绪候选摘要，不打印完整JSON')
         sub.add_argument('--seconds', type=float, default=0, help='预览定时退出，0为手动退出')
         sub.add_argument('--canvas', type=Path, help='保存识别窗口画布')
+        sub.add_argument('--no-daemon', action='store_true', help='禁用常驻 YOLO 守护，强制本地冷启推理')
     pivot = commands.add_parser('fit-tcp', help='从多份真实停稳反馈报告拟合同一刚性测点的位置')
     pivot.add_argument('--feedback', nargs='+', type=Path, required=True)
     pivot.add_argument('--out', type=Path, required=True)
     return p
 
 
+def _try_recognize_via_daemon(args):
+    if getattr(args, 'no_daemon', False) or daemon_ipc.daemons_disabled():
+        return None
+    yolo_sock = daemon_ipc.sock_path('ORBBEC_YOLO_DAEMON_SOCK', daemon_ipc.YOLO_SOCK)
+    cwd = Path.cwd()
+
+    def _abs(p):
+        if p is None:
+            return None
+        path = Path(p)
+        return str(path if path.is_absolute() else (cwd / path).resolve())
+
+    payload = {
+        'cmd': 'recognize',
+        'binding': _abs(args.binding),
+        'config': _abs(args.config) if args.config else None,
+        'snapshot': _abs(args.snapshot),
+        'center_height_mm': args.center_height_mm,
+        'support_relation_confirmed': bool(args.support_relation_confirmed),
+        'same_installation_confirmed': bool(args.same_installation_confirmed),
+        'tool': _abs(args.tool),
+        'fixed_plane': _abs(args.fixed_plane),
+        'base_z_offset_mm': float(args.base_z_offset_mm),
+        'boundary': [[n, float(x), float(y)] for n, x, y in args.boundary],
+        'boundary_point': [[float(x), float(y)] for x, y in args.boundary_point],
+        'roi': list(args.roi) if args.roi is not None else None,
+        'out': _abs(args.out),
+        'quiet': bool(args.quiet),
+    }
+    try:
+        return daemon_ipc.request(yolo_sock, payload, connect_timeout=0.3, timeout=30.0)
+    except OSError:
+        return None
+
+
 def main():
     args = parser().parse_args()
-    bundle = HandeyeBundle(args.binding)
+    if args.command == 'recognize':
+        reply = _try_recognize_via_daemon(args)
+        if reply is not None:
+            if not reply.get('ok'):
+                raise ValueError(reply.get('error') or '常驻 YOLO 守护识别失败')
+            print(f'已保存：{reply["saved"]}')
+            if args.quiet:
+                print(json.dumps({'ready_plans': reply['ready_plans']}, ensure_ascii=False, indent=2))
+            else:
+                print(json.dumps(reply['result_dict'], ensure_ascii=False, indent=2))
+            return 0
+
+    import cv2
+    import numpy as np
+    from arm.handeye_bridge import (HandeyeBundle as _HandeyeBundle, WireHandeyeBridge, read_json,
+                                    save_fixed_base_plane)
+    from arm.wire_geometry import board_plane, fit_pivot, flange_transform
+    from common.config import load_config
+
+    bundle_cls = HandeyeBundle or _HandeyeBundle
+    bundle = bundle_cls(args.binding)
     if args.command == 'audit':
         interface = Path('/sys/class/net')/bundle.settings['channel']
         info = bundle.info()
@@ -106,7 +159,7 @@ def main():
         print(f'固定平面已保存：{target}')
         return 0
     if args.command == 'capture':
-        from arm.stationary_capture import capture_snapshot
+        from arm.stationary_capture import capture_snapshot, daemons_ready_for_bundle
         out = args.out or ROOT/'output/wire_grasp'/datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         if args.frames > 1:
             from arm.stationary_sequence import capture_stationary_sequence
@@ -118,8 +171,13 @@ def main():
             return 0
         if args.scene_roi is not None or args.scene_stationary_confirmed:
             raise ValueError('多帧静止参数仅用于--frames大于1；单帧保持原采集合同')
-        print('请保持机械臂、相机和线材静止，约4秒。仅被动读取CAN，不使能或运动。', flush=True)
-        print(f'配对快照已保存：{capture_snapshot(bundle, out)}')
+        use_daemons = not getattr(args, 'no_daemon', False)
+        if use_daemons and daemons_ready_for_bundle(bundle):
+            print('正在通过常驻视觉服务快速停稳采图（仅被动读取CAN，不使能或运动）...', flush=True)
+        else:
+            print('请保持机械臂、相机和线材静止，约4秒。仅被动读取CAN，不使能或运动。', flush=True)
+        saved = capture_snapshot(bundle, out) if use_daemons else capture_snapshot(bundle, out, use_daemons=False)
+        print(f'配对快照已保存：{saved}')
         return 0
     if args.command == 'verify-sequence':
         from arm.stationary_sequence import verify_stationary_sequence

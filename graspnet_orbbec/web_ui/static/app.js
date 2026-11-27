@@ -1813,7 +1813,8 @@ function bindUIEvents() {
   $('btn-step-capture').addEventListener('click', async () => {
     try {
       await apiPost('/api/tasks/capture', {});
-      showToast('已启动拍照采图（约 4 秒，请保持静止）', 'info');
+      const fast = state.vision_daemons?.camera_daemon && state.vision_daemons?.can_feedback_daemon;
+      showToast(fast ? '已启动快速停稳采图（约 0.5 秒，请保持静止）' : '已启动拍照采图（约 4 秒，请保持静止）', 'info');
     } catch (err) {
       showToast(err.message, 'err');
     }

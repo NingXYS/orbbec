@@ -591,16 +591,18 @@ def attach_terminals(result, detections, masks, cfg=None):
         result.warnings.append('端子与线材实例关联存在歧义，不能据此确认交界')
     elif any(not item['terminal_model_evidence'] for item in result.candidates):
         result.warnings.append('部分几何端部没有可靠的端子实例证据，仍需人工确认')
+    return reports
 
 
-def attach_terminal_guided_boundaries(result, cfg):
+def attach_terminal_guided_boundaries(result, cfg, *, reports=None):
     """可选实验只产生模型交界预测；仍须人工确认和任务5的独立执行复核。"""
     suggestions = {}
     result.automation['terminal_boundary_suggestions'] = suggestions
     result.automation['terminal_guided_candidates'] = []
     if not cfg.get_path('wire.auto.terminal_auto_boundary', False):
         return suggestions
-    reports = associate_terminal_instances(result, cfg)
+    if reports is None:
+        reports = associate_terminal_instances(result, cfg)
     owners = {instance.instance_id: instance for instance in result.instances}
     inset = float(cfg.get_path('wire.inset_px', 12))
     for detection, report in zip(result.terminal_detections, reports):
@@ -912,6 +914,7 @@ class AutomaticWireRecognizer:
 
     def _recognize_yolo_seg(self, full_image, roi_image, roi):
         from segmentation.yolo_wire import (
+            bridge_wire_to_terminal,
             evaluate_stage1_terminals,
             merge_wire_fragments,
             predict_yolo_wire_terminal,
@@ -982,9 +985,9 @@ class AutomaticWireRecognizer:
 
         terminal_enabled = self.cfg.get_path('wire.auto.terminal_enabled', True)
         if terminal_enabled:
-            attach_terminals(result, detections, terminal_masks, self.cfg)
+            reports = attach_terminals(result, detections, terminal_masks, self.cfg)
             if self.cfg.get_path('wire.auto.terminal_auto_boundary', False):
-                attach_terminal_guided_boundaries(result, self.cfg)
+                attach_terminal_guided_boundaries(result, self.cfg, reports=reports)
             result.automation['terminal_status'] = 'ok'
         else:
             result.automation['terminal_status'] = 'disabled'
@@ -1019,6 +1022,24 @@ class AutomaticWireRecognizer:
                     continue
                 other_masks = [m for i, m in enumerate(terminal_masks) if i != t_idx]
                 exclude = np.logical_or.reduce(other_masks) if other_masks else None
+                if bool(self.cfg.get_path('wire.auto.yolo_seg.gap_bridge.enabled', False)) and wire_masks:
+                    bridge = bridge_wire_to_terminal(
+                        full_image, terminal_masks[t_idx], wire_masks,
+                        exclude_mask=exclude, cfg=self.cfg,
+                    )
+                    stage2_info['attempts'].append(
+                        {
+                            'terminal_id': tid,
+                            'method': 'gap_bridge',
+                            'ok': bridge['ok'],
+                            'reason': bridge.get('reason'),
+                            'gap_px': bridge.get('gap_px'),
+                        }
+                    )
+                    if bridge['ok']:
+                        wire_masks[bridge['wire_index']] = bridge['mask']
+                        traced_ids.add(tid)
+                        continue
                 trace = trace_wire_from_terminal(
                     full_image,
                     terminal_masks[t_idx],
@@ -1073,9 +1094,9 @@ class AutomaticWireRecognizer:
                     candidate['terminal_model_evidence'] = []
                     candidate['terminal_status'] = 'geometry_only'
                 if terminal_enabled:
-                    attach_terminals(result, detections, terminal_masks, self.cfg)
+                    reports2 = attach_terminals(result, detections, terminal_masks, self.cfg)
                     if self.cfg.get_path('wire.auto.terminal_auto_boundary', False):
-                        attach_terminal_guided_boundaries(result, self.cfg)
+                        attach_terminal_guided_boundaries(result, self.cfg, reports=reports2)
                 prune_continuing_endpoints(result, self.cfg)
 
             stage2_summary = evaluate_stage1_terminals(

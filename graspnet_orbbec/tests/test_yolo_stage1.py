@@ -518,3 +518,148 @@ def test_flip_parallel_jaw_stages_180_preserves_center_approach_and_angle():
     bad = dict(spec, grasp_center_base_m=[0.31, -0.09, 0.015])
     with pytest.raises(ValueError, match="偏离法兰Z轴"):
         flip_parallel_jaw_stages_180(bad)
+
+
+def test_wire_mask_nms_suppresses_duplicates_and_keeps_parallel_wires():
+    h, w = 160, 240
+    main_wire = np.zeros((h, w), bool)
+    cv2.line(main_wire.view(np.uint8), (20, 40), (200, 40), 1, 5)
+    # 半截重复碎片（被 main_wire 包含）
+    half_dup = np.zeros((h, w), bool)
+    cv2.line(half_dup.view(np.uint8), (60, 40), (140, 40), 1, 5)
+    # 平行第二根线
+    parallel = np.zeros((h, w), bool)
+    cv2.line(parallel.view(np.uint8), (20, 75), (200, 75), 1, 5)
+    # 低分碎片（在 wire_conf=0.45 时应被过滤）
+    low_frag = np.zeros((h, w), bool)
+    cv2.line(low_frag.view(np.uint8), (20, 120), (90, 120), 1, 5)
+
+    cfg = Config({"wire": {"auto": {"yolo_seg": {"wire_conf": 0.45, "wire_mask_nms_iou": 0.45, "wire_mask_nms_containment": 0.70}}}})
+    _, _, wire_masks, wire_scores = filter_and_split_predictions(
+        boxes_xyxy=[[20, 37, 200, 43], [60, 37, 140, 43], [20, 72, 200, 78], [20, 117, 90, 123]],
+        confidences=[0.90, 0.70, 0.85, 0.35],
+        class_ids=[0, 0, 0, 0],
+        masks=np.stack([main_wire, half_dup, parallel, low_frag]),
+        names={0: "wire", 1: "terminal"},
+        cfg=cfg,
+    )
+    assert len(wire_masks) == 2
+    assert wire_scores == pytest.approx([0.90, 0.85])
+
+
+def test_gap_bridge_rescues_1cm_truncated_wire_and_fails_closed():
+    from segmentation.yolo_wire import bridge_wire_to_terminal
+
+    h, w = 240, 360
+    # 浅黄/亮背景 + 深色线材，模拟 00160 末端差 ~35px 未接触端子
+    img = np.full((h, w, 3), (120, 210, 230), np.uint8)
+    cv2.line(img, (40, 120), (160, 120), (25, 25, 25), 5)
+    t_mask = np.zeros((h, w), bool)
+    t_mask[116:125, 160:200] = True
+    img[t_mask] = (170, 185, 190)
+
+    # YOLO 只分出 x=40..125 的线身，距端子左端 x=160 差 35px
+    w_mask = np.zeros((h, w), bool)
+    cv2.line(w_mask.view(np.uint8), (40, 120), (125, 120), 1, 5)
+
+    cfg = Config(
+        {
+            "wire": {
+                "auto": {
+                    "method": "yolo_seg",
+                    "terminal_enabled": True,
+                    "terminal_auto_boundary": True,
+                    "terminal_path_max_distance_px": 20,
+                    "terminal_match": {"max_gap_px": 10, "endpoint_zone_px": 40, "tangent_window_px": 24},
+                    "yolo_seg": {
+                        "wire_conf": 0.45,
+                        "subtract_terminals": True,
+                        "min_wire_component_area": 100,
+                        "prune_spur_px": 20.0,
+                        "stage1_contact_gap_px": 10,
+                        "min_inward_px": 30,
+                        "gap_bridge": {"enabled": True, "max_wire_endpoint_gap_px": 70.0, "min_blackhat": 35.0},
+                        "stage2": {"enabled": True},
+                    },
+                }
+            }
+        }
+    )
+    rec = AutomaticWireRecognizer(cfg)
+    rec.yolo_seg_model = _FakeYoloModel(
+        boxes=[[40, 117, 125, 123], [160, 116, 200, 125]],
+        confs=[0.88, 0.90],
+        classes=[0, 1],
+        masks=np.stack([w_mask, t_mask]),
+    )
+    rec.segmenter._load = lambda: (_ for _ in ()).throw(AssertionError("不应加载SAM2"))
+    res = rec.recognize(img)
+    rep = res.automation["stage1_terminal_report"]
+    assert rep["counts"]["stage2_matched"] == 1
+    assert abs(rep["terminals"][0]["boundary_xy"][0] - 160.0) <= 6.0
+    assert res.automation["stage2_fallback"]["attempts"][0]["method"] == "gap_bridge"
+
+    # 空白间隙应 fail-closed
+    blank = np.full((h, w, 3), (120, 210, 230), np.uint8)
+    fail_res = bridge_wire_to_terminal(blank, t_mask, [w_mask], cfg=cfg)
+    assert fail_res["ok"] is False
+
+
+def test_tip_hook_trim_avoids_false_tangent_discontinuity():
+    h, w = 200, 300
+    img = np.full((h, w, 3), 180, np.uint8)
+    mask = np.zeros((h, w), np.uint8)
+    cv2.line(mask, (40, 100), (240, 100), 1, 5)
+    # 远端加 8px 钩状毛刺（总长 > 64px，不应误判为切线突变）
+    cv2.line(mask, (240, 100), (240, 108), 1, 3)
+    res = analyze_mask(img, mask > 0, prune_spur_px=0.0)
+    assert "tangent_discontinuity" not in res.instances[0].ambiguity_reasons
+
+
+def test_yolo_daemon_unix_socket_roundtrip(tmp_path, monkeypatch):
+    import tests.test_gemini305_depth_grasp as depth_test
+    from common import daemon_ipc
+    from segmentation.yolo_daemon import YoloRecognitionService
+
+    bundle, binding_path, snap, tool_path, image, wire_mask = depth_test._make_depth_snapshot_bundle(tmp_path)
+    monkeypatch.setattr(depth_test.single, "helpers", lambda b: depth_test.PairHelper)
+
+    t_mask = np.zeros_like(wire_mask, dtype=bool)
+    t_mask[397:404, 460:482] = True
+    full_wire = (wire_mask > 0) | t_mask
+
+    fake_model = _FakeYoloModel(
+        boxes=[[460, 398, 760, 403], [460, 397, 482, 404]],
+        confs=[0.92, 0.94],
+        classes=[0, 1],
+        masks=np.stack([full_wire, t_mask]),
+    )
+    sock = tmp_path / "yolo.sock"
+    out_dir = tmp_path / "rec_out"
+    service = YoloRecognitionService(
+        ROOT / "configs/gemini305_yolo_seg.yaml",
+        model_factory=lambda _w, _c: fake_model,
+    )
+    server = daemon_ipc.JsonUnixServer(sock, service.dispatch)
+    server.serve_in_thread()
+    try:
+        h = daemon_ipc.request(sock, {"cmd": "health"})
+        assert h["ok"] and h["ready"]
+        reply = daemon_ipc.request(
+            sock,
+            {
+                "cmd": "recognize",
+                "binding": str(binding_path),
+                "config": str(ROOT / "configs/gemini305_yolo_seg.yaml"),
+                "snapshot": str(snap),
+                "same_installation_confirmed": True,
+                "tool": str(tool_path),
+                "out": str(out_dir),
+                "quiet": True,
+            },
+        )
+        assert reply["ok"] is True
+        assert (out_dir / "recognition.json").is_file()
+        assert any(p["status"] == "base_frame_preview_ready" for p in reply["ready_plans"])
+    finally:
+        server.cleanup()
