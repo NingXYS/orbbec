@@ -1,0 +1,208 @@
+{
+  "schema_version": 1,
+  "purpose": "线材抓取拍照与装配结束后退回的固定开始/待命位置",
+  "robot_model": "piper_x",
+  "reference_frame": "base_link",
+  "joint_names": [
+    "joint1",
+    "joint2",
+    "joint3",
+    "joint4",
+    "joint5",
+    "joint6"
+  ],
+  "orientation_convention": "R = Rz(yaw) @ Ry(pitch) @ Rx(roll); quaternion order xyzw",
+  "target_id": "wire_start_pose_20261126_151556_341093",
+  "recorded_at": "2026-11-26T15:15:56.341093+08:00",
+  "status": "recorded_pending_moveit_validation",
+  "joint_positions_rad": [
+    -0.2086541120759221,
+    0.8088030286666923,
+    -0.4305378198819612,
+    0.6603627757845745,
+    -0.03342305517569141,
+    -0.012950343049797926
+  ],
+  "joint_positions_deg": [
+    -11.955,
+    46.341,
+    -24.668,
+    37.836,
+    -1.9150000000000003,
+    -0.742
+  ],
+  "flange_goal": {
+    "position_m": [
+      0.161019,
+      -0.032891,
+      0.20727099999999998
+    ],
+    "position_mm": [
+      161.019,
+      -32.891,
+      207.271
+    ],
+    "quaternion_xyzw": [
+      -0.6083133250043073,
+      0.7327196150935704,
+      -0.22799572845218732,
+      0.20271855387924043
+    ],
+    "rpy_rad": [
+      -2.521808782914087,
+      0.01968731396249604,
+      -1.749500588906596
+    ],
+    "rpy_deg": [
+      -144.489,
+      1.1280000000000001,
+      -100.239
+    ],
+    "T_base_frame": [
+      [
+        -0.17772017307062693,
+        -0.7990082819819493,
+        0.574457400864503,
+        0.161019
+      ],
+      [
+        -0.9838841394318348,
+        0.15594569285952084,
+        -0.08748108968823869,
+        -0.032891
+      ],
+      [
+        -0.019686042218386015,
+        -0.5807466798896209,
+        -0.8138462714413318,
+        0.20727099999999998
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ]
+  },
+  "grasp_tcp_goal": {
+    "position_m": [
+      0.2385707491167079,
+      -0.04470094710791222,
+      0.09740175335542019
+    ],
+    "position_mm": [
+      238.5707491167079,
+      -44.70094710791222,
+      97.40175335542018
+    ],
+    "quaternion_xyzw": [
+      -0.6083133250043073,
+      0.7327196150935704,
+      -0.22799572845218732,
+      0.20271855387924043
+    ],
+    "rpy_rad": [
+      -2.521808782914087,
+      0.01968731396249604,
+      -1.749500588906596
+    ],
+    "rpy_deg": [
+      -144.489,
+      1.1280000000000001,
+      -100.239
+    ],
+    "T_base_frame": [
+      [
+        -0.17772017307062693,
+        -0.7990082819819493,
+        0.574457400864503,
+        0.2385707491167079
+      ],
+      [
+        -0.9838841394318348,
+        0.15594569285952084,
+        -0.08748108968823869,
+        -0.04470094710791222
+      ],
+      [
+        -0.019686042218386015,
+        -0.5807466798896209,
+        -0.8138462714413318,
+        0.09740175335542019
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ]
+  },
+  "tool": {
+    "file": "configs/wire_tool_piper_x_135mm_00R6.json",
+    "sha256": "9871c32300b2eca6e3909e6e1e56599a7cfd44bc996450093b563ffe29df05c1",
+    "T_flange_grasp": [
+      [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0,
+        0.135
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "limitations": [
+      "该文件使用操作者指定的135mm夹持中心，不是独立计量验收的TCP",
+      "若夹指安装或夹持面改变，必须重新测量"
+    ]
+  },
+  "integration_validation": {
+    "status": "pending_for_recorded_start_pose"
+  },
+  "observation": {
+    "source": "passive_socketcan_official_sdk_decoder",
+    "application_frames_sent": 0,
+    "sdk_session_connected": false,
+    "initial_report": "/home/ning/orbbec/graspnet_orbbec/output/wire_grasp/start_pose_record_20261126_151550_264565/state_01.json",
+    "verification_report": "/home/ning/orbbec/graspnet_orbbec/output/wire_grasp/start_pose_record_20261126_151550_264565/state_02.json",
+    "initial_sha256": "b0ace76b19e17e7d8afcd189e202e5b5d63909ff08c57810d3b5c72f8007725f",
+    "verification_sha256": "2fcbf161ee4638b0295556dee17fc111dbfba255703786b9dc9a0823c65640bc",
+    "sample_deltas": {
+      "position_m": 0.0,
+      "orientation_rad": 0.0,
+      "max_joint_rad": 0.0
+    },
+    "continuous_stability_validated": false,
+    "ctrl_mode": 2,
+    "teach_status": 2
+  },
+  "planning_contract": {
+    "preferred_goal": "recorded_joint_configuration_to_preserve_arm_posture",
+    "pose_goal_reference": "flange_goal when tcp_link coincides with link6",
+    "gripper_policy": "记录开始位置不改变夹爪状态；回起始位需显式确认夹爪策略",
+    "execution_allowed": false,
+    "joint_limit_violations": [],
+    "limits_source": "../agilex_official_ws/src/agx_arm_ros/src/agx_arm_description/agx_arm_urdf/piper_x/urdf/piper_x_description.urdf",
+    "blockers": [
+      "operator_must_exit_teaching_mode",
+      "physical_obstacles_and_camera_mount_not_in_planning_scene"
+    ]
+  }
+}

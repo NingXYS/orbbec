@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Piper X 线材视觉抓取与装配上位机</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ==================== 顶部常驻状态与急停栏 ==================== -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-mark">PX</div>
+          <div>
+            <div class="brand-title">Piper X 线材视觉抓取与装配上位机</div>
+            <div class="brand-sub" id="connection-sub">离线本地控制面 · 127.0.0.1</div>
+          </div>
+        </div>
+
+        <div class="status-strip">
+          <button type="button" class="status-pill clickable" id="pill-can0" title="点击查看 can0 状态与配置命令">
+            <span class="dot"></span>
+            <span id="pill-can0-text">can0: 检查中</span>
+          </button>
+
+          <span class="status-pill" id="pill-driver" title="官方驱动 + MoveIt 链路状态">
+            <span class="dot"></span>
+            <span id="pill-driver-text">驱动/MoveIt: 离线</span>
+          </span>
+
+          <span class="status-pill" id="pill-arm" title="机械臂反馈连接与使能状态">
+            <span class="dot"></span>
+            <span id="pill-arm-text">机械臂: 离线</span>
+          </span>
+
+          <span class="status-pill" id="pill-teach" title="控制模式 / 示教状态">
+            <span class="dot"></span>
+            <span id="pill-teach-text">模式: 未知</span>
+          </span>
+
+          <span class="status-pill" id="pill-diag" title="电机与夹爪诊断状态">
+            <span class="dot"></span>
+            <span id="pill-diag-text">诊断: 未知</span>
+          </span>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="topbar-group">
+          <label class="rviz-toggle" id="rviz-toggle-wrap" title="启动官方驱动时是否显示 RViz 窗口">
+            <input type="checkbox" id="chk-rviz" checked />
+            <span>RViz</span>
+          </label>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-driver-start">启动驱动</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-driver-stop" disabled>安全停止</button>
+        </div>
+
+        <div class="topbar-group">
+          <button type="button" class="btn btn-success btn-sm" id="btn-arm-enable" disabled>使能</button>
+          <button type="button" class="btn btn-warn btn-sm" id="btn-arm-disable" disabled>失能</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-wake-gripper" disabled title="按官方手册短时开控制门控发送 50mm 开口唤醒夹爪">唤醒夹爪</button>
+        </div>
+
+        <button type="button" class="btn-estop" id="btn-estop" title="调用 /piper_x/emergency_stop；发生危险时务必优先拍下实体急停！">
+          <span>软件急停</span>
+          <span class="btn-estop-sub">实体急停优先</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- ==================== 主体三栏工作区 ==================== -->
+    <main class="workspace">
+      <!-- ==================== 左栏：点位示教与抓取控制 ==================== -->
+      <aside class="col col-scroll">
+        <!-- 1. 开始位置（拍照/待命位）卡片 -->
+        <section class="card">
+          <div class="card-header">
+            <div class="card-title">开始位置（拍照 / 待命位）</div>
+            <span class="badge" id="badge-start-pose">未配置</span>
+          </div>
+          <div class="card-body">
+            <div class="pose-summary-grid mono" id="start-pose-summary">
+              <div class="kv-line"><span class="k">文件</span><span class="v">configs/wire_start_pose.json</span></div>
+              <div class="kv-line"><span class="k">记录时间</span><span class="v" id="sp-recorded-at">—</span></div>
+              <div class="kv-line"><span class="k">六轴 (°)</span><span class="v" id="sp-joints">—</span></div>
+              <div class="kv-line"><span class="k">法兰 XYZ</span><span class="v" id="sp-flange">—</span></div>
+              <div class="kv-line"><span class="k">TCP XYZ</span><span class="v" id="sp-tcp">—</span></div>
+            </div>
+            <div class="guide-note">
+              操作引导：切换示教并拖动至拍照待命位，停稳后点击记录（被动双采样，不发运动指令），记录后退出示教再规划/回位。
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-sm" id="btn-record-start">物理拖动后记录开始位</button>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-sm" id="btn-plan-start" disabled>仅规划回开始位</button>
+              <button type="button" class="btn btn-warn btn-sm" id="btn-exec-start" disabled>移动到开始位</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. 装配终点卡片 -->
+        <section class="card">
+          <div class="card-header">
+            <div class="card-title">固定装配终点</div>
+            <span class="badge" id="badge-assembly-pose">读取中</span>
+          </div>
+          <div class="card-body">
+            <div class="pose-summary-grid mono" id="assembly-pose-summary">
+              <div class="kv-line"><span class="k">文件</span><span class="v">configs/wire_assembly_fixed_20261106.json</span></div>
+              <div class="kv-line"><span class="k">记录时间</span><span class="v" id="ap-recorded-at">—</span></div>
+              <div class="kv-line"><span class="k">六轴 (°)</span><span class="v" id="ap-joints">—</span></div>
+              <div class="kv-line"><span class="k">法兰 XYZ</span><span class="v" id="ap-flange">—</span></div>
+              <div class="kv-line"><span class="k">TCP XYZ</span><span class="v" id="ap-tcp">—</span></div>
+              <div class="kv-line"><span class="k">末段接近</span><span class="v" id="ap-approach">—</span></div>
+            </div>
+            <div class="guide-note">
+              提醒：拖动至最终装配点（非提前30mm入口），记录前务必停稳，记录成功后退出示教并重新只规划验收。
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-sm" id="btn-record-assembly">物理拖动后记录装配终点</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. 模式与独立流程开关 -->
+        <section class="card">
+          <div class="card-header">
+            <div class="card-title">作业模式与流程开关</div>
+            <span class="badge info" id="badge-mode-tag">分步确认</span>
+          </div>
+          <div class="card-body">
+            <div class="segmented" role="tablist" aria-label="作业模式">
+              <button type="button" id="mode-btn-step" class="active">分步确认模式</button>
+              <button type="button" id="mode-btn-auto">一键自动模式</button>
+            </div>
+
+            <div class="switch-list">
+              <label class="switch-item">
+                <div class="switch-label">
+                  <strong>启用固定装配转移</strong>
+                  <span>夹取抬升后沿 base_link -Y 直线 30mm 进入装配点</span>
+                </div>
+                <input type="checkbox" class="toggle-input" id="sw-assembly" checked />
+              </label>
+
+              <label class="switch-item">
+                <div class="switch-label">
+                  <strong>装配到位后自动松爪</strong>
+                  <span>到达装配点并稳定验收后自动打开夹爪</span>
+                </div>
+                <input type="checkbox" class="toggle-input" id="sw-release" />
+              </label>
+
+              <label class="switch-item">
+                <div class="switch-label">
+                  <strong>装配完成后自动回开始位置</strong>
+                  <span>先沿 +Y 直线退刀 30mm，再关节规划回开始位</span>
+                </div>
+                <input type="checkbox" class="toggle-input" id="sw-return-start" />
+              </label>
+            </div>
+
+            <!-- 联动安全警告条：回开始位开 & 自动松爪关 -->
+            <div class="alert warn hidden" id="warn-closed-return">
+              <strong>注意：</strong>将保持夹持状态沿 +Y 退刀并返回开始位，仅用于空跑/验证！如需放下线材请同时开启“装配到位后自动松爪”。
+            </div>
+
+            <!-- 联动提示：未配置开始位 -->
+            <div class="alert err hidden" id="warn-missing-start">
+              尚未配置开始位置（<code>wire_start_pose.json</code>），请先在上方“开始位置”卡片拖动并示教记录后再启用自动回开始位置。
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. 抓取操作入口 -->
+        <section class="card">
+          <div class="card-header">
+            <div class="card-title">抓取与规划执行</div>
+            <span class="badge mono" id="badge-selected-cand">候选: —</span>
+          </div>
+          <div class="card-body">
+            <!-- 分步模式面板 -->
+            <div id="panel-step-actions" class="step-stack">
+              <button type="button" class="btn step-btn" id="btn-step-capture">
+                <span><span class="step-num">1</span>拍照采图（静止快照）</span>
+                <span class="badge" id="st-step-capture">待执行</span>
+              </button>
+              <button type="button" class="btn step-btn" id="btn-step-recognize">
+                <span><span class="step-num">2</span>YOLO-Seg 识别定位</span>
+                <span class="badge" id="st-step-recognize">待执行</span>
+              </button>
+              <button type="button" class="btn btn-primary step-btn" id="btn-step-plan">
+                <span><span class="step-num">3</span>只规划验收（不动真机）</span>
+                <span class="badge" id="st-step-plan">待执行</span>
+              </button>
+              <button type="button" class="btn btn-danger step-btn" id="btn-step-execute" disabled>
+                <span><span class="step-num">4</span>执行真机抓取</span>
+                <span class="badge" id="st-step-execute">受门控</span>
+              </button>
+            </div>
+
+            <!-- 一键自动模式面板 -->
+            <div id="panel-auto-actions" class="step-stack hidden">
+              <div class="alert info">
+                一键模式将依次串联：采图 → YOLO-Seg 识别 → 自动择优 → MoveIt 规划/执行（按上方三个流程开关生效）。
+              </div>
+              <button type="button" class="btn btn-warn" id="btn-auto-run">
+                一键自动执行（含风险与模式确认）
+              </button>
+            </div>
+
+            <!-- 当前执行门控阻断说明 -->
+            <div class="blocker-box hidden" id="exec-blocker-box">
+              <strong>真机执行门控阻断（不可跳过）：</strong>
+              <ul id="exec-blocker-list"></ul>
+            </div>
+
+            <!-- 兜底入口 -->
+            <div class="btn-row" style="padding-top:4px; border-top:1px solid var(--border-subtle);">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-sam2-fallback" title="YOLO-Seg 未检出或遮挡严重时启动 SAM2 人工交互确认">
+                SAM2 人工确认兜底
+              </button>
+            </div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- ==================== 中栏：视觉与抓取检视区 ==================== -->
+      <section class="center-col">
+        <div class="card vision-card">
+          <!-- 数据选择与视图模式栏 -->
+          <div class="vision-toolbar">
+            <div class="selector-row">
+              <label class="select-group">
+                <span>快照</span>
+                <select class="ctrl-select" id="sel-snapshot"></select>
+              </label>
+              <label class="select-group">
+                <span>识别</span>
+                <select class="ctrl-select" id="sel-recognition"></select>
+              </label>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh-data" title="刷新快照、识别与报告列表">刷新</button>
+            </div>
+
+            <div class="view-tabs" role="tablist" aria-label="视图模式">
+              <button type="button" data-view="rgb">RGB 原图</button>
+              <button type="button" data-view="depth">对齐深度伪彩图</button>
+              <button type="button" data-view="grasp" class="active">抓取位置与方向</button>
+              <button type="button" data-view="split">分屏对比</button>
+            </div>
+          </div>
+
+          <!-- 图层开关与缩放栏 -->
+          <div class="layer-bar">
+            <div class="layer-checks">
+              <label><input type="checkbox" id="lyr-centerline" checked /><span class="swatch" style="background:#f5b82e"></span>中心线</label>
+              <label><input type="checkbox" id="lyr-boundary" checked /><span class="swatch" style="background:#ff4fa3"></span>交界点</label>
+              <label><input type="checkbox" id="lyr-grasp" checked /><span class="swatch" style="background:#2ee68a"></span>3D抓取点</label>
+              <label><input type="checkbox" id="lyr-directions" checked /><span class="swatch" style="background:#22d3ee"></span>闭合/切线</label>
+              <label><input type="checkbox" id="lyr-labels" checked />ID标牌</label>
+              <label title="在抓取视图中使用识别阶段渲染的 overlay.png 作为底图"><input type="checkbox" id="lyr-overlay-base" />overlay底图</label>
+            </div>
+            <div class="zoom-controls">
+              <span class="mono" id="cursor-uv-readout" style="color:var(--text-muted); margin-right:6px;">u:— v:—</span>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-zoom-out" title="缩小">−</button>
+              <span class="mono" id="zoom-pct" style="min-width:42px; text-align:center;">100%</span>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-zoom-in" title="放大">+</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-zoom-reset" title="复位视图">复位</button>
+            </div>
+          </div>
+
+          <!-- 核心画布容器 -->
+          <div class="canvas-stage" id="canvas-stage">
+            <canvas id="vision-canvas"></canvas>
+          </div>
+
+          <!-- 深度图统计与伪彩色标条 -->
+          <div class="depth-legend-bar" id="depth-legend-bar">
+            <div class="colorbar-wrap">
+              <span>深度色标</span>
+              <span class="mono" id="depth-min-mm">— mm</span>
+              <div class="colorbar-gradient" title="由近到远伪彩映射"></div>
+              <span class="mono" id="depth-max-mm">— mm</span>
+            </div>
+            <div class="mono" style="display:flex; gap:12px; flex-wrap:wrap;">
+              <span>有效范围: <strong id="depth-range-text">—</strong></span>
+              <span>空洞率: <strong id="depth-hole-text">—</strong></span>
+              <span>分辨率: <strong id="depth-res-text">—</strong></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 候选抓取列表 -->
+        <div class="card candidates-card">
+          <div class="card-header">
+            <div class="card-title">
+              候选抓取列表
+              <span class="badge" id="badge-cand-count">0 个候选</span>
+            </div>
+            <span class="mono" style="font-size:11px; color:var(--text-muted);" id="rec-meta-info">未加载识别结果</span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>状态</th>
+                  <th>置信度</th>
+                  <th>grasp_base (mm)</th>
+                  <th>闭合方向 / 夹角</th>
+                  <th>readiness_blockers（阻断项）</th>
+                </tr>
+              </thead>
+              <tbody id="candidates-tbody">
+                <tr><td colspan="6" style="text-align:center; color:var(--text-muted); padding:20px;">请选择识别目录或执行 YOLO-Seg 识别</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 右栏：遥测、进度、报告与日志 ==================== -->
+      <aside class="col">
+        <!-- 1. 实时遥测面板 -->
+        <section class="card" style="flex:0 0 auto;">
+          <div class="card-header">
+            <div class="card-title">实时遥测与诊断</div>
+            <span class="badge mono" id="badge-telemetry-hz">离线</span>
+          </div>
+          <div class="card-body" style="gap:6px;">
+            <div class="joints-grid" id="joints-grid">
+              <div class="joint-cell"><span class="j-name">J1</span><span class="j-val" id="j-val-0">—°</span></div>
+              <div class="joint-cell"><span class="j-name">J2</span><span class="j-val" id="j-val-1">—°</span></div>
+              <div class="joint-cell"><span class="j-name">J3</span><span class="j-val" id="j-val-2">—°</span></div>
+              <div class="joint-cell"><span class="j-name">J4</span><span class="j-val" id="j-val-3">—°</span></div>
+              <div class="joint-cell"><span class="j-name">J5</span><span class="j-val" id="j-val-4">—°</span></div>
+              <div class="joint-cell"><span class="j-name">J6</span><span class="j-val" id="j-val-5">—°</span></div>
+            </div>
+
+            <div class="pose-dual mono">
+              <div class="pose-box">
+                <div class="pose-box-title">法兰位姿 (base_link)</div>
+                <div>XYZ: <span id="tel-flange-xyz">—</span></div>
+                <div>RPY: <span id="tel-flange-rpy">—</span></div>
+              </div>
+              <div class="pose-box">
+                <div class="pose-box-title">135mm 夹持 TCP</div>
+                <div>XYZ: <span id="tel-tcp-xyz">—</span></div>
+                <div>开口: <span id="tel-gripper-mm">—</span></div>
+              </div>
+            </div>
+
+            <div class="ctrl-badges" id="ctrl-badges">
+              <span class="badge" id="ctrl-jsb">joint_state_broadcaster: —</span>
+              <span class="badge" id="ctrl-arm">arm_controller: —</span>
+              <span class="badge" id="ctrl-grip">gripper_controller: —</span>
+            </div>
+
+            <div class="kv-line" style="font-size:11px;">
+              <span class="k">电机 / 夹爪诊断</span>
+              <span class="v mono" id="tel-diag-detail">等待 ROS 桥接反馈…</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. 当前任务阶段进度条 -->
+        <section class="card" style="flex:0 0 auto;">
+          <div class="card-header">
+            <div class="card-title">
+              任务进度
+              <span class="badge" id="badge-task-state">空闲</span>
+            </div>
+            <button type="button" class="btn btn-danger btn-sm" id="btn-task-abort" disabled>中断任务</button>
+          </div>
+          <div class="card-body" style="gap:6px;">
+            <div class="stage-pipeline" id="stage-pipeline">
+              <div class="stage-chip" data-stage="capture">1. 采图</div>
+              <div class="stage-chip" data-stage="recognize">2. 识别</div>
+              <div class="stage-chip" data-stage="pregrasp">3. 预抓取</div>
+              <div class="stage-chip" data-stage="grasp">4. 抓取</div>
+              <div class="stage-chip" data-stage="gripper_close">5. 闭合</div>
+              <div class="stage-chip" data-stage="lift">6. 抬升</div>
+              <div class="stage-chip" data-stage="assembly_entry">7. 装配入口</div>
+              <div class="stage-chip" data-stage="assembly">8. 装配末段</div>
+              <div class="stage-chip" data-stage="gripper_release">9. 松爪</div>
+              <div class="stage-chip" data-stage="assembly_retract">10. +Y退刀</div>
+              <div class="stage-chip" data-stage="return_start">11. 回起始位</div>
+            </div>
+            <div class="kv-line" style="font-size:11px;">
+              <span class="k">当前任务</span>
+              <span class="v mono" id="task-current-label">无运行中任务</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. report.json 验收摘要卡片 -->
+        <section class="card" style="flex:0 0 auto;">
+          <div class="card-header">
+            <div class="card-title">规划 / 执行验收摘要</div>
+            <select class="ctrl-select" id="sel-report" style="max-width:170px; padding:2px 5px; font-size:11px;"></select>
+          </div>
+          <div class="card-body" style="padding:7px 9px;">
+            <div class="report-summary" id="report-summary-box">
+              <div class="kv-line">
+                <span class="k">status</span>
+                <span class="v mono" id="rep-status">—</span>
+              </div>
+              <div class="kv-line">
+                <span class="k">physical_motion_performed</span>
+                <span class="v mono" id="rep-motion">—</span>
+              </div>
+              <div class="kv-line">
+                <span class="k">execution_allowed / 复核</span>
+                <span class="v mono" id="rep-gates">—</span>
+              </div>
+              <div id="rep-blockers-wrap" class="hidden" style="color:#fecaca; font-size:11px;"></div>
+              <div id="rep-warnings-wrap" class="hidden" style="color:#fde68a; font-size:11px;"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. 实时日志终端流 -->
+        <section class="card log-card">
+          <div class="card-header">
+            <div class="card-title">实时日志流</div>
+            <div style="display:flex; gap:5px; align-items:center;">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-log-autoscroll" data-active="1">自动滚动: 开</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-log-clear">清屏</button>
+            </div>
+          </div>
+          <div class="log-terminal" id="log-terminal" aria-live="polite"></div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <!-- 悬停像素深度浮标 -->
+  <div class="pixel-tooltip" id="pixel-tooltip"></div>
+
+  <!-- 通用确认与信息弹窗 -->
+  <div class="modal-backdrop" id="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="modal-title">确认操作</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="modal-close-x">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-footer" id="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Toast 通知栈 -->
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

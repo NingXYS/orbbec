@@ -205,11 +205,23 @@ def subtract_terminal_masks(
     subtracted_px = 0
     dropped_empty = 0
 
+    cut_collar_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    cut_smooth_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    cut_collar = (
+        cv2.dilate(terminal_union.astype(np.uint8), cut_collar_kernel) > 0
+        if terminal_union is not None
+        else None
+    )
+
     for wm, ws in zip(wire_masks, wire_scores):
         if terminal_union is not None:
             overlap_px = int(np.logical_and(wm, terminal_union).sum())
             subtracted_px += overlap_px
             insulation = np.logical_and(wm, ~terminal_union)
+            if overlap_px > 0 and cut_collar is not None:
+                # 仅在扣除端子的切口局部邻域做 3x3 椭圆开运算，去除 1-2px 锯齿毛刺，不侵蚀线身其他区域。
+                opened = cv2.morphologyEx(insulation.astype(np.uint8), cv2.MORPH_OPEN, cut_smooth_kernel) > 0
+                insulation = np.where(cut_collar, opened, insulation)
         else:
             insulation = wm
         parts, st = clean_wire_mask(

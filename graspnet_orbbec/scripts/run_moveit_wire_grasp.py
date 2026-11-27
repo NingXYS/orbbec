@@ -23,6 +23,8 @@ from arm.handeye_bridge import sha256
 from arm.feedback_safety import MotionAudit, update_joints, require_joints
 from arm.assembly_target import (flange_lever_bounds, limit_flange_speed, load_assembly_target,
                                  validate_runtime_assembly, validate_y_approach)
+from arm.start_pose import (DEFAULT_START_POSE_RELPATH, load_start_pose,
+                            validate_runtime_start_pose)
 from arm.grasp_angle import closing_angle_deg, CLOSING_MIN_DEG
 from arm.moveit_wire_adapter import transform_to_pose
 
@@ -93,7 +95,13 @@ def parser():
     node.add_argument('--arrival-joint-tolerance-rad', type=float, default=0.02,
                       help='装配六轴到位容差；Y轴末段稳定验收额外收紧至最多0.005rad')
     node.add_argument('--assembly-target', type=Path,
-                      help='显式追加固定装配关节目标；抬升后保持夹持并转移，不自动松爪')
+                      help='显式追加固定装配关节目标；抬升后保持夹持并转移，默认不自动松爪')
+    node.add_argument('--release-after-assembly', action='store_true',
+                      help='到达装配目标并验收后自动松开夹爪；必须同时提供 --assembly-target')
+    node.add_argument('--return-to-start', action='store_true',
+                      help='装配完成后先沿base_link Y轴直线退刀再回开始位置；必须提供带final_approach的--assembly-target与有效的--start-pose')
+    node.add_argument('--start-pose', type=Path, default=ROOT/DEFAULT_START_POSE_RELPATH,
+                      help=f'开始/待命位置配置文件（默认 {DEFAULT_START_POSE_RELPATH}）')
     node.add_argument(
         '--allow-nominal-urdf-tool',
         action='store_true',
@@ -165,28 +173,36 @@ def diagnostic_level(value):
     return int(value)
 
 
-def reverse_cartesian_trajectory(solution, stage):
+def validate_cartesian_trajectory(solution, stage, *, label='装配笛卡尔轨迹'):
     trajectory = copy.deepcopy(solution)
     joints = trajectory.joint_trajectory
     if (set(joints.joint_names) != set(stage['joint_names']) or len(joints.points) < 2
             or trajectory.multi_dof_joint_trajectory.points):
-        raise ValueError('装配笛卡尔轨迹需要完整六轴和至少两个轨迹点')
+        raise ValueError(f'{label}需要完整六轴和至少两个轨迹点')
     times = [p.time_from_start.sec*10**9+p.time_from_start.nanosec for p in joints.points]
     if times[0] != 0 or any(b <= a for a, b in zip(times, times[1:])):
-        raise ValueError('装配笛卡尔轨迹缺少有效递增时间戳')
+        raise ValueError(f'{label}缺少有效递增时间戳')
     previous = None
     for point in joints.points:
         if len(point.positions) != 6 or not np.isfinite(point.positions).all():
-            raise ValueError('装配笛卡尔轨迹关节值无效')
+            raise ValueError(f'{label}关节值无效')
         for vector in (point.velocities, point.accelerations, point.effort):
             if vector and (len(vector) != 6 or not np.isfinite(vector).all()):
-                raise ValueError('装配笛卡尔轨迹导数无效')
+                raise ValueError(f'{label}导数无效')
         if previous is not None and np.max(np.abs(np.array(point.positions)-previous)) > 0.1:
-            raise ValueError('装配笛卡尔轨迹存在大于0.1rad的关节跳变')
+            raise ValueError(f'{label}存在大于0.1rad的关节跳变')
         previous = np.array(point.positions)
     expected = [stage['joint_positions_rad'][stage['joint_names'].index(n)] for n in joints.joint_names]
     if np.max(np.abs(np.array(joints.points[0].positions)-expected)) > 1e-6:
-        raise ValueError('装配笛卡尔轨迹起点不是记录的固定六轴目标')
+        raise ValueError(f'{label}起点不是记录的固定六轴目标')
+    for point in joints.points:
+        point.effort = []
+    return trajectory, times
+
+
+def reverse_cartesian_trajectory(solution, stage):
+    trajectory, times = validate_cartesian_trajectory(solution, stage, label='装配笛卡尔轨迹')
+    joints = trajectory.joint_trajectory
     for point, ns in zip(joints.points, times):
         point.time_from_start.sec, point.time_from_start.nanosec = divmod(times[-1]-ns, 10**9)
         point.velocities = [-v for v in point.velocities]
@@ -211,6 +227,7 @@ class WireMoveGroup(Node):
         self._execute_trajectory = ActionClient(self, ExecuteTrajectory,
                                                 namespaced(args.namespace, 'execute_trajectory'))
         self._assembly_cartesian = None
+        self._cartesian_trajectories = {}
         self._gripper_action = ActionClient(
             self,
             FollowJointTrajectory,
@@ -622,6 +639,27 @@ class WireMoveGroup(Node):
         result['T_base_flange_model'] = actual.tolist()
         return result
 
+    def validate_start_pose_goal(self, stage):
+        if self.args.expected_parent_frame != 'link6':
+            raise ValueError('开始位置法兰必须使用 link6')
+        request = GetParameters.Request()
+        request.names = ['robot_description']
+        urdf = self._call_service(GetParameters, 'move_group/get_parameters', request).values[0].string_value
+        actual = self._assembly_fk(stage['joint_names'], stage['joint_positions_rad'])
+        result = validate_runtime_start_pose(stage, urdf, actual)
+        result['T_base_flange_model'] = actual.tolist()
+        return result
+
+    def _check_trajectory_state_validity(self, joints, gripper_width_m, *, label='装配直线'):
+        for point in joints.points:
+            request = GetStateValidity.Request()
+            request.group_name = self.args.group
+            request.robot_state.joint_state.name = list(joints.joint_names) + ['gripper']
+            request.robot_state.joint_state.position = list(point.positions) + [float(gripper_width_m)]
+            checked = self._call_service(GetStateValidity, 'check_state_validity', request)
+            if not checked.valid:
+                raise ValueError(f'{label}碰撞复查失败')
+
     def prepare_assembly_approach(self, stage):
         runtime = self.validate_assembly_goal(stage)
         goal_matrix = np.array(runtime['T_base_flange_model'])
@@ -653,6 +691,7 @@ class WireMoveGroup(Node):
         radii = [runtime['flange_lever_bounds_m'][name] for name in joints.joint_names]
         speed_bound = limit_flange_speed(joints, radii, float(approach.get('max_speed_m_s', 0.01)))
         self._assembly_cartesian = trajectory
+        self._cartesian_trajectories['assembly'] = trajectory
         stage['kind'] = 'cartesian_y'
         stage['cartesian_check'] = dict(checked, max_speed_m_s=speed_bound, speed_check="spline_upper_bound",
                                          trajectory=message_to_ordereddict(trajectory))
@@ -664,31 +703,103 @@ class WireMoveGroup(Node):
         entry.pop('cartesian_check', None)
         return entry
 
+    def prepare_assembly_retract(self, assembly, planning_gripper_width_m):
+        approach = assembly.get('final_approach')
+        if not approach:
+            raise ValueError('装配退刀需要有效的 assembly.final_approach 直线定义')
+        runtime = self.validate_assembly_goal(assembly)
+        goal_matrix = np.array(runtime['T_base_flange_model'])
+        retract_direction = -int(approach['direction'])
+        retract_distance = float(approach['distance_m'])
+        retract_max_speed = float(approach.get('max_speed_m_s', 0.01))
+        if retract_direction not in (-1, 1) or not 0.005 <= retract_distance <= 0.1 or not 0 < retract_max_speed <= 0.01:
+            raise ValueError('装配退刀参数无效：需要 base_link Y轴、5–100mm长度与<=10mm/s限速')
+        retract_matrix = goal_matrix.copy()
+        retract_matrix[1, 3] += retract_direction * retract_distance
+        request = GetCartesianPath.Request()
+        request.header.frame_id = self.args.base_frame
+        request.group_name = self.args.group
+        request.link_name = self.args.tip_link
+        request.start_state.joint_state.name = list(assembly['joint_names']) + ['gripper']
+        request.start_state.joint_state.position = list(assembly['joint_positions_rad']) + [float(planning_gripper_width_m)]
+        request.waypoints = [pose_matrix(transform_to_pose(retract_matrix))]
+        request.max_step = 0.001
+        request.jump_threshold = 2.0
+        request.revolute_jump_threshold = 0.1
+        request.avoid_collisions = True
+        request.max_velocity_scaling_factor = self.args.vel
+        request.max_acceleration_scaling_factor = self.args.acc
+        # 从装配固定六轴构型沿反向Y轴（当前+Y）直线退刀，严禁回退普通关节规划。
+        response = self._call_service(GetCartesianPath, 'compute_cartesian_path', request)
+        if (response.error_code.val != MoveItErrorCodes.SUCCESS or not math.isfinite(response.fraction)
+                or response.fraction < 1.0-1e-9):
+            raise ValueError(f'装配退刀Y轴直线未完整规划：fraction={response.fraction:.6f}')
+        trajectory, _ = validate_cartesian_trajectory(response.solution, assembly, label='装配退刀笛卡尔轨迹')
+        joints = trajectory.joint_trajectory
+        transforms = [self._assembly_fk(joints.joint_names, point.positions) for point in joints.points]
+        checked = validate_y_approach(transforms, retract_direction, retract_distance)
+        radii = [runtime['flange_lever_bounds_m'][name] for name in joints.joint_names]
+        speed_bound = limit_flange_speed(joints, radii, retract_max_speed)
+        self._check_trajectory_state_validity(joints, planning_gripper_width_m, label='装配退刀直线')
+        self._cartesian_trajectories['assembly_retract'] = trajectory
+        return {
+            'name': 'assembly_retract',
+            'kind': 'cartesian_y',
+            'joint_names': list(joints.joint_names),
+            'joint_positions_rad': list(joints.points[-1].positions),
+            'pose': transform_to_pose(transforms[-1]),
+            'T_base_flange': transforms[-1].tolist(),
+            'planning_gripper_width_m': float(planning_gripper_width_m),
+            'joint_goal_tolerance_rad': 0.001,
+            'retract_spec': {
+                'frame_id': 'base_link',
+                'axis': 'y',
+                'direction': retract_direction,
+                'distance_m': retract_distance,
+                'max_speed_m_s': retract_max_speed,
+            },
+            'cartesian_check': dict(
+                checked,
+                max_speed_m_s=speed_bound,
+                speed_check='spline_upper_bound',
+                collision_checked_points=len(joints.points),
+                trajectory=message_to_ordereddict(trajectory),
+            ),
+        }
+
     def plan_or_execute_cartesian(self, stage, plan_only, start_positions):
-        if self._assembly_cartesian is None:
-            raise ValueError('装配直线尚未准备')
-        trajectory = self._assembly_cartesian
+        stage_name = stage.get('name', 'assembly')
+        trajectories = getattr(self, '_cartesian_trajectories', {})
+        trajectory = trajectories.get(stage_name)
+        if trajectory is None and stage_name == 'assembly':
+            trajectory = self._assembly_cartesian
+        if trajectory is None:
+            raise ValueError(f'{stage_name}笛卡尔直线尚未准备')
         joints = trajectory.joint_trajectory
         expected = [joints.points[0].positions[joints.joint_names.index(n)] for n in self.args.joints]
         actual = start_positions if plan_only else [self._joint_positions[n] for n in self.args.joints]
         if actual is None or np.max(np.abs(np.array(actual)-expected)) > 0.005:
-            raise ValueError('装配直线入口六轴偏差超过0.005rad，拒绝拼接')
-        if not plan_only:
-            for point in joints.points:
-                request = GetStateValidity.Request()
-                request.group_name = self.args.group
-                request.robot_state.joint_state.name = list(joints.joint_names) + ['gripper']
-                self._require_joint_feedback(['gripper'])
-                request.robot_state.joint_state.position = list(point.positions) + [self._joint_positions['gripper']]
-                checked = self._call_service(GetStateValidity, 'check_state_validity', request)
-                if not checked.valid:
-                    raise ValueError('装配直线执行前碰撞复查失败')
+            raise ValueError(f'{stage_name}直线入口六轴偏差超过0.005rad，拒绝拼接')
+        if plan_only:
+            if stage_name == 'assembly_retract':
+                width = stage.get('planning_gripper_width_m', self.spec['gripper']['close_width_m'])
+                self._check_trajectory_state_validity(joints, width, label='装配退刀直线')
+        else:
+            self._require_joint_feedback(['gripper'])
+            self._check_trajectory_state_validity(
+                joints,
+                self._joint_positions['gripper'],
+                label='装配退刀直线执行前' if stage_name == 'assembly_retract' else '装配直线执行前',
+            )
             self._require_safe_diagnostics()
-            self.require_held_gripper()
+            if stage_name == 'assembly_retract' and getattr(self.args, 'release_after_assembly', False):
+                self.require_released_gripper()
+            else:
+                self.require_held_gripper()
             self._require_joint_feedback()
             actual = [self._joint_positions[n] for n in self.args.joints]
             if np.max(np.abs(np.array(actual)-expected)) > 0.005:
-                raise ValueError('装配直线执行前入口状态发生变化')
+                raise ValueError(f'{stage_name}直线执行前入口状态发生变化')
             if not self._execute_trajectory.wait_for_server(timeout_sec=5.0):
                 raise RuntimeError('官方ExecuteTrajectory未就绪')
             self._require_safe_diagnostics()
@@ -696,14 +807,19 @@ class WireMoveGroup(Node):
             goal.trajectory = trajectory
             future = self._execute_trajectory.send_goal_async(goal)
             if not self._spin_for(10.0, future.done):
-                raise RuntimeError('装配直线发送超时')
+                raise RuntimeError(f'{stage_name}直线发送超时')
             handle = future.result()
             if handle is None or not handle.accepted:
-                raise RuntimeError('装配直线执行被拒绝')
-            wrapped = self._action_result(handle, self.args.goal_timeout, '装配直线', monitor=True)
+                raise RuntimeError(f'{stage_name}直线执行被拒绝')
+            wrapped = self._action_result(
+                handle,
+                self.args.goal_timeout,
+                '装配退刀直线' if stage_name == 'assembly_retract' else '装配直线',
+                monitor=True,
+            )
             if wrapped.status != GoalStatus.STATUS_SUCCEEDED or wrapped.result.error_code.val != MoveItErrorCodes.SUCCESS:
-                raise RuntimeError('装配直线执行失败')
-        return {'name': 'assembly', 'ok': True, 'plan_only': plan_only,
+                raise RuntimeError(f'{stage_name}直线执行失败')
+        return {'name': stage_name, 'ok': True, 'plan_only': plan_only,
                 'trajectory_points': len(joints.points), 'cartesian_check': stage['cartesian_check'],
                 'final_joint_positions': [joints.points[-1].positions[joints.joint_names.index(n)]
                                           for n in self.args.joints]}
@@ -714,6 +830,19 @@ class WireMoveGroup(Node):
         if not 0 <= width <= 0.01:
             raise ValueError(f'装配转移前夹爪未保持闭合：{width:.4f}m')
         return {'width_m': width, 'note': '闭合反馈不等于独立确认夹持成功'}
+
+    def require_released_gripper(self):
+        self._require_joint_feedback(['gripper'])
+        width = self._joint_positions['gripper']
+        open_width = float(self.spec['gripper']['open_width_m'])
+        if width < open_width - 0.01:
+            raise ValueError(f'装配退刀前夹爪未保持打开：width={width:.4f}m, expected>={open_width - 0.01:.4f}m')
+        return {'width_m': width, 'expected_open_width_m': open_width}
+
+    def require_control_gate_ready(self):
+        if not self._gate.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError('官方控制门控服务未就绪')
+        return {'gate_service': resolved(self.args.namespace, self.args.gate_service), 'ready': True}
 
     def wait_actual_joints(self, stage):
         errors = {}
@@ -727,7 +856,7 @@ class WireMoveGroup(Node):
         return {'joint_errors_rad': dict(errors),
                 'tolerance_rad': self.args.arrival_joint_tolerance_rad}
 
-    def wait_assembly_arrival(self, stage):
+    def _wait_stable_arrival(self, stage, *, label='装配'):
         target = np.array(stage['T_base_flange'])
         stable_since = None
         measured = {}
@@ -746,7 +875,7 @@ class WireMoveGroup(Node):
                         'joint_errors_rad': errors,
                         'actual_joint_positions_rad': [self._joint_positions[n] for n in stage['joint_names']],
                         'actual_T_base_flange': actual.tolist()}
-            # 同一轮反馈同时满足关节、位置及姿态，持续0.5秒后才报告装配到位。
+            # 同一轮反馈同时满足关节、位置及姿态，持续0.5秒后才报告到位。
             good = (measured['position_error_m'] <= 0.002 and measured['rotation_error_rad'] <= 0.01
                     and max(errors.values()) <= min(self.args.arrival_joint_tolerance_rad, 0.005))
             if not good:
@@ -755,8 +884,14 @@ class WireMoveGroup(Node):
             stable_since = now if stable_since is None else stable_since
             return now-stable_since >= 0.5
         if not self._spin_for(self.args.arrival_timeout, stable):
-            raise RuntimeError(f'装配稳定到位超时（2mm/0.01rad/0.005rad，持续0.5s）：{measured}')
+            raise RuntimeError(f'{label}稳定到位超时（2mm/0.01rad/0.005rad，持续0.5s）：{measured}')
         return dict(measured, stable_duration_s=0.5)
+
+    def wait_assembly_arrival(self, stage):
+        return WireMoveGroup._wait_stable_arrival(self, stage, label='装配')
+
+    def wait_start_pose_arrival(self, stage):
+        return WireMoveGroup._wait_stable_arrival(self, stage, label='开始位置')
 
     def wait_grasp_angle(self):
         review = self.spec['closing_angle_review']
@@ -882,9 +1017,12 @@ class WireMoveGroup(Node):
 
 
 def run_motion_sequence(node, args, spec, report, recheck_source):
-    """成功完成闭合及抬升后才转移；任一异常直接中断，不自动松爪。"""
-    report['feedback_checks']['parallel_jaw_ik_symmetry'] = node.resolve_parallel_jaw_symmetry(spec)
+    """成功完成闭合及抬升后才转移；按显式参数执行装配后松爪与安全退回开始位置，任一异常直接中断。"""
+    if hasattr(node, 'resolve_parallel_jaw_symmetry'):
+        report['feedback_checks']['parallel_jaw_ik_symmetry'] = node.resolve_parallel_jaw_symmetry(spec)
     assembly = next((stage for stage in spec['stages'] if stage['name'] == 'assembly'), None)
+    release_after_assembly = bool(getattr(args, 'release_after_assembly', False))
+    return_to_start = bool(getattr(args, 'return_to_start', False))
     if args.execute:
         recheck_source()
         node._motion_audit.attempt('gripper_open')
@@ -943,8 +1081,9 @@ def run_motion_sequence(node, args, spec, report, recheck_source):
                 start_positions, start_is_diff = result['final_joint_positions'], False
         if args.execute:
             node._motion_audit.attempt('assembly')
-        report['motion_results'].append(node.plan_or_execute(
-            'assembly', assembly, not args.execute, start_positions, start_is_diff))
+        assembly_result = node.plan_or_execute(
+            'assembly', assembly, not args.execute, start_positions, start_is_diff)
+        report['motion_results'].append(assembly_result)
         if args.execute:
             if assembly.get('final_approach'):
                 report['feedback_checks']['assembly_arrival'] = node.wait_assembly_arrival(assembly)
@@ -952,14 +1091,75 @@ def run_motion_sequence(node, args, spec, report, recheck_source):
                 report['feedback_checks']['assembly_joint_arrival'] = node.wait_actual_joints(assembly)
                 report['feedback_checks']['assembly_arrival'] = node.wait_actual_pose('assembly', assembly['pose'])
             report['feedback_checks']['assembly_gripper_after'] = node.require_held_gripper()
+        else:
+            start_positions, start_is_diff = assembly_result['final_joint_positions'], False
+
+        if release_after_assembly:
+            if args.execute:
+                recheck_source()
+                node._require_safe_diagnostics()
+                node._motion_audit.attempt('gripper_release')
+                release_result = node.command_gripper(
+                    spec['gripper']['open_width_m'],
+                    spec['gripper']['force_n'],
+                    expect_open=True,
+                )
+                release_result['stage'] = 'release_after_assembly'
+                report['gripper_results'].append(release_result)
+                report['feedback_checks']['assembly_gripper_release'] = release_result
+            else:
+                report['feedback_checks']['assembly_gripper_release_planned'] = {
+                    'planned_width_m': float(spec['gripper']['open_width_m']),
+                    'executed': False,
+                }
+
+        retract = next((s for s in spec['stages'] if s['name'] == 'assembly_retract'), None)
+        return_start = next((s for s in spec['stages'] if s['name'] == 'return_start'), None)
+        if return_to_start or retract is not None or return_start is not None:
+            if retract is None or return_start is None:
+                raise ValueError('回开始位置缺少 assembly_retract 直线退刀或 return_start 阶段')
+            if retract.get('kind') != 'cartesian_y':
+                raise ValueError('assembly_retract 必须使用笛卡尔Y轴直线退刀，禁止回退普通关节规划')
+            if args.execute:
+                recheck_source()
+                node._require_safe_diagnostics()
+                if not release_after_assembly:
+                    report['feedback_checks']['assembly_retract_gripper_before'] = node.require_held_gripper()
+                node._motion_audit.attempt('assembly_retract')
+            retract_result = node.plan_or_execute(
+                'assembly_retract', retract, not args.execute, start_positions, start_is_diff)
+            report['motion_results'].append(retract_result)
+            if args.execute:
+                report['feedback_checks']['assembly_retract_arrival'] = node.wait_assembly_arrival(retract)
+            else:
+                start_positions, start_is_diff = retract_result['final_joint_positions'], False
+
+            if args.execute:
+                recheck_source()
+                node._require_safe_diagnostics()
+                report['feedback_checks']['return_start_runtime'] = node.validate_start_pose_goal(return_start)
+                node._motion_audit.attempt('return_start')
+            return_result = node.plan_or_execute(
+                'return_start', return_start, not args.execute, start_positions, start_is_diff)
+            report['motion_results'].append(return_result)
+            if args.execute:
+                wait_return = getattr(node, 'wait_start_pose_arrival', node.wait_assembly_arrival)
+                report['feedback_checks']['return_start_arrival'] = wait_return(return_start)
     report['status'] = 'executed' if args.execute else 'planned_only'
 
 
 def main():
     args = parser().parse_args()
+    release_after_assembly = bool(getattr(args, 'release_after_assembly', False))
+    return_to_start = bool(getattr(args, 'return_to_start', False))
+    start_pose_path = getattr(args, 'start_pose', None)
     try:
         if args.report is not None and args.report.exists():
             raise ValueError(f'报告路径已存在，拒绝覆盖：{args.report}')
+        if release_after_assembly and args.assembly_target is None:
+            raise ValueError('开启 --release-after-assembly 必须同时提供 --assembly-target')
+        if return_to_start and args.assembly_target is None:
+            raise ValueError('开启 --return-to-start 必须同时提供有效的 --assembly-target')
         source, recognition = load_recognition(args.recognition)
         source_hash = sha256(source)
         spec = build_motion_spec(
@@ -972,13 +1172,33 @@ def main():
             binding_file=args.binding,
         )
         assembly = None
+        start_pose = None
+        post_assembly_gripper_width = None
         if args.assembly_target is not None:
             assembly = load_assembly_target(args.assembly_target, root=ROOT,
                                             frame_id=args.base_frame, joints=args.joints)
             assembly['planning_gripper_width_m'] = spec['gripper']['close_width_m']
             next(s for s in spec['stages'] if s['name'] == 'lift')['planning_gripper_width_m'] = spec['gripper']['close_width_m']
             spec['stages'].append(assembly)
-            spec['warnings'].extend(assembly['warnings'])
+            spec['warnings'] = list(dict.fromkeys(spec.get('warnings', []) + assembly['warnings']))
+        if return_to_start:
+            if assembly is None or not assembly.get('final_approach'):
+                raise ValueError('开启 --return-to-start 需要 --assembly-target 包含有效的 final_approach 直线定义')
+            if start_pose_path is None:
+                raise ValueError('开启 --return-to-start 必须提供有效的 --start-pose')
+            start_pose = load_start_pose(start_pose_path, root=ROOT,
+                                         frame_id=args.base_frame, joints=args.joints)
+            post_assembly_gripper_width = (
+                spec['gripper']['open_width_m']
+                if release_after_assembly
+                else spec['gripper']['close_width_m']
+            )
+            start_pose['planning_gripper_width_m'] = post_assembly_gripper_width
+            spec['stages'].append(start_pose)
+            extra_warnings = list(start_pose['warnings'])
+            if not release_after_assembly:
+                extra_warnings.append('returning_to_start_with_gripper_closed')
+            spec['warnings'] = list(dict.fromkeys(spec.get('warnings', []) + extra_warnings))
         if args.execute and not spec['execution_allowed']:
             raise ValueError('真机执行阻断：'+', '.join(spec['execution_blockers']))
     except (OSError, ValueError) as exc:
@@ -993,6 +1213,11 @@ def main():
                                            frame_id=args.base_frame, joints=args.joints)
             if current['source_sha256'] != assembly['source_sha256']:
                 raise ValueError('装配目标文件在会话期间改变')
+        if start_pose is not None:
+            current_start = load_start_pose(start_pose['source'], root=ROOT,
+                                            frame_id=args.base_frame, joints=args.joints)
+            if current_start['source_sha256'] != start_pose['source_sha256']:
+                raise ValueError('开始位置文件在会话期间改变')
         if sha256(source) != source_hash:
             raise ValueError('识别文件在会话期间改变')
         checked = build_motion_spec(recognition, args.candidate_id, frame_id=args.base_frame,
@@ -1004,13 +1229,18 @@ def main():
         'schema_version': 2,
         'status': 'started',
         'execute_requested': bool(args.execute),
+        'release_after_assembly': release_after_assembly,
+        'return_to_start': return_to_start,
         'source_recognition': str(source),
         'motion_spec': spec,
+        'warnings': list(spec.get('warnings', [])),
         'feedback_checks': {},
         'motion_results': [],
         'gripper_results': [],
         'physical_motion_performed': False,
     }
+    if start_pose is not None:
+        report['source_start_pose'] = start_pose['source']
     try:
         node.wait_ready(args.execute)
         report['feedback_checks']['parent_tip'] = node._require_parent_tip_identity()
@@ -1021,8 +1251,18 @@ def main():
             report['feedback_checks']['assembly_runtime_initial'] = node.validate_assembly_goal(assembly)
             if assembly.get('final_approach'):
                 entry = node.prepare_assembly_approach(assembly)
-                spec['stages'].insert(-1, entry)
-            print('已启用固定装配转移：抬升后到示教六轴目标，保持夹爪闭合；现场路径由操作者测试。')
+                assembly_idx = spec['stages'].index(assembly)
+                spec['stages'].insert(assembly_idx, entry)
+            print('已启用固定装配转移：抬升后到示教六轴目标；现场路径由操作者测试。')
+        if start_pose is not None:
+            report['feedback_checks']['return_start_runtime_initial'] = node.validate_start_pose_goal(start_pose)
+            retract = node.prepare_assembly_retract(assembly, post_assembly_gripper_width)
+            assembly_idx = spec['stages'].index(assembly)
+            spec['stages'].insert(assembly_idx + 1, retract)
+            print(
+                f"已启用安全退回开始位置：装配后沿base_link {'+Y' if retract['retract_spec']['direction'] > 0 else '-Y'} "
+                f"直线退刀 {retract['retract_spec']['distance_m']*1000:.1f}mm 后回到 {start_pose.get('target_id')}"
+            )
         run_motion_sequence(node, args, spec, report, recheck_source)
     except KeyboardInterrupt:
         report['status'] = 'interrupted'
@@ -1040,6 +1280,7 @@ def main():
             f"candidate={spec['candidate_id']} stages={len(report['motion_results'])}"
         )
     finally:
+        report['warnings'] = list(spec.get('warnings', []))
         report.update(node._motion_audit.report())
         report['completed_at'] = datetime.now().astimezone().isoformat()
         report_path = args.report or (

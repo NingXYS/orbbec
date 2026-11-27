@@ -21,6 +21,9 @@ usage() {
   --tool <json>             夹爪工具文件（默认 configs/wire_tool_piper_x_135mm_00R6.json）
   --assembly-target <json>  固定装配目标（默认 configs/wire_assembly_fixed_20261106.json）
   --no-assembly             不转移到固定装配点（仅抓取并抬升）
+  --release-after-assembly  装配到达验收后松开夹爪（不可与 --no-assembly 同用）
+  --return-to-start         装配后沿Y轴直线退刀并回到开始位置（不可与 --no-assembly 同用）
+  --start-pose <json>       开始位置配置文件（默认 configs/wire_start_pose.json）
   -h, --help                显示本帮助并退出
 EOF
 }
@@ -34,6 +37,9 @@ binding="configs/wire_handeye_00R6.json"
 tool_file="configs/wire_tool_piper_x_135mm_00R6.json"
 assembly_target="configs/wire_assembly_fixed_20261106.json"
 no_assembly=false
+release_after_assembly=false
+return_to_start=false
+start_pose=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -46,6 +52,9 @@ while [[ $# -gt 0 ]]; do
     --tool) tool_file="$2"; shift 2 ;;
     --assembly-target) assembly_target="$2"; shift 2 ;;
     --no-assembly) no_assembly=true; shift ;;
+    --release-after-assembly) release_after_assembly=true; shift ;;
+    --return-to-start) return_to_start=true; shift ;;
+    --start-pose) start_pose="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知参数: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -53,6 +62,10 @@ done
 
 if $auto_enable && ! $execute; then
   echo "错误：--auto-enable 仅可与 --execute 同时使用" >&2
+  exit 2
+fi
+if $no_assembly && ($release_after_assembly || $return_to_start); then
+  echo "错误：--release-after-assembly 与 --return-to-start 不可与 --no-assembly 同时使用" >&2
   exit 2
 fi
 
@@ -131,6 +144,15 @@ moveit_args=(
 )
 if ! $no_assembly; then
   moveit_args+=(--assembly-target "$assembly_target")
+fi
+if $release_after_assembly; then
+  moveit_args+=(--release-after-assembly)
+fi
+if $return_to_start; then
+  moveit_args+=(--return-to-start)
+fi
+if [[ -n "$start_pose" ]]; then
+  moveit_args+=(--start-pose "$start_pose")
 fi
 if $execute; then
   moveit_args+=(--execute)
