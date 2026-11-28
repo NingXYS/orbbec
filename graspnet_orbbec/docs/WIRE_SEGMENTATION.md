@@ -42,7 +42,7 @@ python scripts/run_live_gui.py --wire-auto --no-target \
   --from-dir output/live/20261026_181146 --wire-seconds 18
 ```
 
-旧版密集搜索在该帧从 24 个自动掩码中保留两段可见细线（合计 5138 像素），端部附近候选约为 `(341,241)` 和 `(392,268)`，首次完整处理含模型加载约 7.25 秒。该记录保存在 `output/wire_auto_verified/`，属于旧实现，不能作为当前快速模式耗时。当前修复与复测见 [WIRE_REPAIR_REPORT.md](WIRE_REPAIR_REPORT.md)。
+旧版密集搜索在该帧从 24 个自动掩码中保留两段可见细线（合计 5138 像素），端部附近候选约为 `(341,241)` 和 `(392,268)`，首次完整处理含模型加载约 7.25 秒。该记录保存在 `output/wire_auto_verified/`，属于旧实现，不能作为当前快速模式耗时。当前修复与复测见 [WIRE_REPAIR_REPORT.md](archive/WIRE_REPAIR_REPORT.md)。
 
 ### 手动提示与纠错
 
@@ -56,7 +56,7 @@ python scripts/run_live_gui.py --wire --no-target
 
 - 在左侧原图**拖框圈住线材**，松开后分割；框只是提示，输出为真实像素掩码。
 - 左键点击线身增加前景点；右键点击桌面/其他线材增加背景点。重新拖框会清空此前点提示。
-- 手动纠正后核对掩码只含目标线身，无粘连/交叉，按V单独复核，再Shift确认交界；修改提示后须重做复核。手眼预览同样支持这些操作。原图/实例掩码的复核绑定及限制见[手动纠正说明](MANUAL_WIRE_CORRECTION.md)。
+- 手动纠正后核对掩码只含目标线身，无粘连/交叉，按V单独复核，再Shift确认交界；修改提示后须重做复核。手眼预览同样支持这些操作。原图/实例掩码的复核绑定及限制见[手动纠正说明](archive/MANUAL_WIRE_CORRECTION.md)。
 - 第一次点选会冻结提示原图。右侧始终显示同一张原图的结果，防止移动相机后旧掩码错贴新画面。
 - 空格或 `C` 清除提示、结果并恢复实时画面；开始下一轮需要重新拖框或点选。
 - `S` 保存；识别失败或还没有结果时，会将真实原图和诊断信息保存至 `output/wire_debug/`，方便复现漏分。`Q` / ESC 退出。首次分割要加载模型，后续复用同一个模型。
@@ -114,7 +114,7 @@ python scripts/run_live_gui.py --wire --no-target \
 
 使用 [Meta 官方 SAM2](https://github.com/facebookresearch/sam2) 的 SAM2.1 Hiera small。源码固定于 `2b90b9f5ceec907a1c18123530e92e794ad901a4`；检查点来自[官方分发地址](https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_small.pt)，SHA256 为 `6d1aa6f30de5c92224f8172114de081d104bbd23dd9dc5c58996f0cad5dc4d38`。
 
-端子检测复用 [YOLO_TEST.md](YOLO_TEST.md) 中已有的本地 YOLOv8x-seg 权重与 `.yolo-deps` 依赖；不修改原 YOLO 测试入口或权重。
+端子检测复用 [YOLO_TEST.md](archive/YOLO_TEST.md) 中已有的本地 YOLOv8x-seg 权重与 `.yolo-deps` 依赖；不修改原 YOLO 测试入口或权重。
 
 已在本机项目中安装。新环境运行 `bash scripts/install_sam2.sh`：源码放在 `third_party/sam2`，额外依赖放在 `third_party/sam2_runtime`，权重放在 `weights/sam2`。脚本不会升级已有 PyTorch/CUDA，不会编译附加 CUDA 扩展，也不会重置已有不同版本的 SAM2 源码。现有环境需具备 PyTorch、torchvision、OpenCV、NumPy、scikit-image 和 PyYAML；本机使用项目 `.conda`。
 
@@ -124,12 +124,12 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .conda/bin/python -m pytest tests/test_wire_seg
 
 ## 自动正点搜索与排除区域
 
-原自动种子算法默认保持兼容。可配置的种子区域、ROI坐标合同、调试输出和纯离线A/B工具见 [SAM2自动正点区域说明](WIRE_SEED_REGIONS.md)。区域只限制提示点，不裁切最终线材掩码；不改变YOLO、14mm抓取策略或机械臂控制。
+原自动种子算法默认保持兼容。可配置的种子区域、ROI坐标合同、调试输出和纯离线A/B工具见 [SAM2自动正点区域说明](archive/WIRE_SEED_REGIONS.md)。区域只限制提示点，不裁切最终线材掩码；不改变YOLO、14mm抓取策略或机械臂控制。
 
 ## 多线材实例与歧义
 
-独立来源掩码、实例ID、中心线、接触/交叉阻断及recognition.json扩展见 [实例schema说明](WIRE_INSTANCES.md)。GUI合成掩码只用于显示，人工确认不能解除实例歧义。
+独立来源掩码、实例ID、中心线、接触/交叉阻断及recognition.json扩展见 [实例schema说明](archive/WIRE_INSTANCES.md)。GUI合成掩码只用于显示，人工确认不能解除实例歧义。
 
 ## 端子与线材实例语义关联
 
-YOLO结果按具体实例评估距离、切线及局部连接；不确定时保留歧义，不能单独生成执行许可。配置、证据schema及限制见 [端子实例关联说明](TERMINAL_INSTANCE_ASSOCIATION.md)。
+YOLO结果按具体实例评估距离、切线及局部连接；不确定时保留歧义，不能单独生成执行许可。配置、证据schema及限制见 [端子实例关联说明](archive/TERMINAL_INSTANCE_ASSOCIATION.md)。

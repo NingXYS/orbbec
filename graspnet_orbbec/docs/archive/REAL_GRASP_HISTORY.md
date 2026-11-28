@@ -1,6 +1,6 @@
 # Piper X 抓取：历史冻结结果与实验记录
 
-整理：2026-11-04。本页从旧日常手册移入历史资料，仅供追溯和冻结结果复核。**不是日常执行流程，也不提供复用旧坐标的执行许可。** 新场景按[日常手册](REAL_GRASP_STARTUP.md)重新采图、测高度和确认交界；排错见[故障手册](REAL_GRASP_TROUBLESHOOTING.md)。
+整理：2026-11-04。本页从旧日常手册移入历史资料，仅供追溯和冻结结果复核。**不是日常执行流程，也不提供复用旧坐标的执行许可。** 新场景按[日常手册](../REAL_GRASP_STARTUP.md)重新采图、测高度和确认交界；排错见[故障手册](../REAL_GRASP_TROUBLESHOOTING.md)。
 
 ## 历史冻结结果复核
 
@@ -97,5 +97,5 @@ output/wire_grasp/real_20261103_204658_fixed-plane-yolo-b02-01/recognition.json
 
 - [历史官方部署记录](PIPER_X_OFFICIAL_BRINGUP_HISTORY.md)：官方版本、部署与连接记录，含不同时点状态。
 - [官方MoveIt接视觉交接](交接文档_官方MoveIt接视觉_20261103.md)：现场测试及后续适配更新。
-- [适配接口与坐标合同](MOVEIT_VISION_GRASP.md)：技术资料，历史数值不作为本次现场输入。
-- [迁移路径说明](PORTABLE_DEPLOYMENT.md)：环境位置和重新编译约定。
+- [适配接口与坐标合同](../MOVEIT_VISION_GRASP.md)：技术资料，历史数值不作为本次现场输入。
+- [迁移路径说明](../PORTABLE_DEPLOYMENT.md)：环境位置和重新编译约定。

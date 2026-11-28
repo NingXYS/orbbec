@@ -63,7 +63,7 @@ PYTHONDONTWRITEBYTECODE=1 .conda/bin/python scripts/compare_wire_seeds.py \
 
 ## 现有识别流程中的调试输出
 
-用配置副本运行现有CLI：`run_wire_grasp.sh`要求把全局 `--config configs/wire_seed_ab.yaml` 放在 `preview`或`recognize`子命令之前；其余快照、平面、高度和工具参数沿用[日常手册](REAL_GRASP_STARTUP.md)。本功能不新增启动或控制脚本。
+用配置副本运行现有CLI：`run_wire_grasp.sh`要求把全局 `--config configs/wire_seed_ab.yaml` 放在 `preview`或`recognize`子命令之前；其余快照、平面、高度和工具参数沿用[日常手册](../REAL_GRASP_STARTUP.md)。本功能不新增启动或控制脚本。
 
 开启 `seed_debug` 后，每次推理在配置目录下建立独占 `seeds_<唯一ID>/`：
 

@@ -23,11 +23,11 @@
 | `output/wire_grasp/real_20261103_213751_mainpath-manual-01/recognition.json` | `M10` | 允许 → 仅规划 |
 | `output/wire_grasp/real_20261104_104006_roi-manual-01/recognition.json` | `M2` | 允许 → 仅规划 |
 
-其余目标原先已有阻断；新增门控不会解除原有阻断。完整逐目标结果见 [compatibility.json](../output/visual_path_gate_validation_20261104_task5/compatibility.json)。该报告是本次本地文件快照，不自动代表未来新增文件。
+其余目标原先已有阻断；新增门控不会解除原有阻断。完整逐目标结果见 [compatibility.json](../../output/visual_path_gate_validation_20261104_task5/compatibility.json)。该报告是本次本地文件快照，不自动代表未来新增文件。
 
 ## 使用新数据完成复核
 
-1. 按[日常手册](REAL_GRASP_STARTUP.md)重新检查当前CAN、真实反馈、安装、平面、工具及现场安全。
+1. 按[日常手册](../REAL_GRASP_STARTUP.md)重新检查当前CAN、真实反馈、安装、平面、工具及现场安全。
 2. 采集新的配对照片，重新测量线材高度。安装/桌面变化时先重建相应有效标定或平面，不直接复用旧坐标。
 3. 使用本轮实例分离及路径门控代码重新识别。确认实例清晰、无交叉/断线歧义，Shift点击本次金属/绝缘交界，再S保存。
 4. 核对保存结果的 `boundary_verification`、`visual_path_validation`、`verification_stages`及 `readiness_blockers`。模型预测不能代替人工确认；坐标成功不能代替实例验证。

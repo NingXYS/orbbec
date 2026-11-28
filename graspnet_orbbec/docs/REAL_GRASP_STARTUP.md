@@ -36,9 +36,9 @@
 | A | `~/orbbec` | 官方驱动、MoveIt、RViz；启动后保持运行 |
 | B | `~/orbbec/graspnet_orbbec` | 反馈检查、新采图、识别、规划及可选执行 |
 
-历史照片只用于[冻结结果复核](REAL_GRASP_HISTORY.md)，不是日常执行入口。异常处理见[故障手册](REAL_GRASP_TROUBLESHOOTING.md)，迁移依赖见[迁移说明](PORTABLE_DEPLOYMENT.md)。
+历史照片只用于[冻结结果复核](archive/REAL_GRASP_HISTORY.md)，不是日常执行入口。异常处理见[故障手册](REAL_GRASP_TROUBLESHOOTING.md)，迁移依赖见[迁移说明](PORTABLE_DEPLOYMENT.md)。
 
-来源门控修复后，旧快照/旧JSON保持可分析，但执行前需用新采集合同重采并重新确认，不要手补来源字段。见[修复与兼容性](AUDIT_FIXES_20261104.md)。
+来源门控修复后，旧快照/旧JSON保持可分析，但执行前需用新采集合同重采并重新确认，不要手补来源字段。见[修复与兼容性](archive/AUDIT_FIXES_20261104.md)。
 
 需要自己重新示教固定装配点时，按[重新记录装配位置](ASSEMBLY_FIXED_TARGET.md#自己重新记录装配位置)操作：摆到最终目标后运行 `bash scripts/record_assembly_target.sh`，再退出示教并重新只规划。
 
@@ -105,7 +105,7 @@ bash scripts/run_wire_grasp.sh capture --out "$snapshot_dir"
 
 看到“配对快照已保存”，并确认目录内有 `pair.json` 和 `capture/COMPLETE` 才继续。失败时保留原目录，不覆盖或伪造配对文件。
 
-需要保存同一静止场景的5–10张独立原始RGB时，参见[可选多帧采集与manifest](STATIONARY_RGB_SEQUENCE.md)。默认单帧不变；多帧仅采集和验收，不融合识别结果或自动运动。
+需要保存同一静止场景的5–10张独立原始RGB时，参见[可选多帧采集与manifest](archive/STATIONARY_RGB_SEQUENCE.md)。默认单帧不变；多帧仅采集和验收，不融合识别结果或自动运动。
 
 ## 4. 终端B：SAM2识别并人工确认交界（Gemini 305 软件对齐深度）
 
@@ -126,7 +126,7 @@ bash scripts/run_wire_grasp.sh preview \
 
 端子模型漏检时，只要线材实例与局部路径有效，仍可人工确认交界并继续定位、只规划。模型检出端子后也须完成相同检查；线材实例歧义、尺度缺失或来源校验失败时停止。
 
-若Shift提示“实例归属存在歧义”，先在左侧**目标线身中段普通左键点一下**，等待重新分割；右键可补背景负点。检查新掩码只包含目标线身、没有粘连/交叉/断裂，按 **V复核线身**，再 **Shift+左键确认交界**。新补点会使复核失效，须重新按V；自动分割已清晰时不要求V。详见[手动纠正流程](MANUAL_WIRE_CORRECTION.md)。
+若Shift提示“实例归属存在歧义”，先在左侧**目标线身中段普通左键点一下**，等待重新分割；右键可补背景负点。检查新掩码只包含目标线身、没有粘连/交叉/断裂，按 **V复核线身**，再 **Shift+左键确认交界**。新补点会使复核失效，须重新按V；自动分割已清晰时不要求V。详见[手动纠正流程](archive/MANUAL_WIRE_CORRECTION.md)。
 
 ## 5. 终端B：保存并选择本次候选
 
@@ -172,7 +172,7 @@ bash scripts/run_moveit_wire_grasp.sh \
 
 这一步不加 `--execute`。程序打印报告路径；检查报告顶层 `status=planned_only`、`physical_motion_performed=false`，以及 **`motion_spec` 内**的 `execution_allowed`、`execution_blockers` 和 `warnings`。只有 `execution_allowed=true`、`execution_blockers=[]`，且警告已人工评估，才考虑真机执行；否则停在规划预览。
 
-新结果还需 `motion_spec.visual_path_review.passed=true` 和 `motion_spec.source_review.passed=true`，分别表示局部路径及实际快照来源复验通过。`execution_source_missing` / `execution_source_invalid` 时按[修复说明](AUDIT_FIXES_20261104.md)重采并重新确认，不手补字段或删除阻断。旧JSON不能因坐标可用或 `path_ambiguous=false`获准执行；[复核步骤](VISUAL_PATH_COMPATIBILITY.md)说明如何重新生成证据。
+新结果还需 `motion_spec.visual_path_review.passed=true` 和 `motion_spec.source_review.passed=true`，分别表示局部路径及实际快照来源复验通过。`execution_source_missing` / `execution_source_invalid` 时按[修复说明](archive/AUDIT_FIXES_20261104.md)重采并重新确认，不手补字段或删除阻断。旧JSON不能因坐标可用或 `path_ambiguous=false`获准执行；[复核步骤](archive/VISUAL_PATH_COMPATIBILITY.md)说明如何重新生成证据。
 
 本手册已指定固定装配目标，因此只规划检查预抓取、抓取、抬升、装配直线入口、装配末段五段。末段沿 base_link -Y 直线进入30 mm并保持装配姿态，速度上限10 mm/s。若不需要装配转移，删除只规划和执行命令中的 `--assembly-target`；此时只规划仍只检查预抓取、抓取两段。人工查看目标、接近方向和运动空间，确认桌面、支架、相机及线材不会碰撞。适配器不自动把这些物体加入MoveIt场景，不能仅凭规划成功断言现场安全或视觉绝对精度达标。
 

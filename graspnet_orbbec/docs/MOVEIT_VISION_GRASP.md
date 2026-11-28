@@ -39,7 +39,7 @@
 
 [Piper X 视觉抓取真机启动手册](REAL_GRASP_STARTUP.md)
 
-日常操作只使用本次新快照及人工确认的候选；启动、环境配置、只规划和可选执行命令统一见上述主手册。旧快照与特定候选的说明移至[历史冻结结果复核](REAL_GRASP_HISTORY.md)。执行许可须查看规划报告的 `motion_spec.execution_allowed` 和 `motion_spec.execution_blockers`，不能仅凭控制器或规划返回成功执行。
+日常操作只使用本次新快照及人工确认的候选；启动、环境配置、只规划和可选执行命令统一见上述主手册。旧快照与特定候选的说明移至[历史冻结结果复核](archive/REAL_GRASP_HISTORY.md)。执行许可须查看规划报告的 `motion_spec.execution_allowed` 和 `motion_spec.execution_blockers`，不能仅凭控制器或规划返回成功执行。
 
 报告默认写到新的 `output/wire_grasp/moveit_<timestamp>_<candidate>/report.json`。
 
@@ -82,6 +82,6 @@
 
 ## 局部路径门控（2026-11-04）
 
-执行资格增加独立的[视觉路径复核](VISUAL_PATH_VALIDATION.md)。旧JSON可分析，但缺少新证据时只允许规划；名义工具授权不绕过此门控，历史目标资格变化见[兼容性报告](VISUAL_PATH_COMPATIBILITY.md)。
+执行资格增加独立的[视觉路径复核](archive/VISUAL_PATH_VALIDATION.md)。旧JSON可分析，但缺少新证据时只允许规划；名义工具授权不绕过此门控，历史目标资格变化见[兼容性报告](archive/VISUAL_PATH_COMPATIBILITY.md)。
 
 装配入口及最终点采用同时稳定验收：2 mm / 0.01 rad / 各轴最多0.005 rad，持续0.5秒。抓取闭合轴与线材切线范围收紧到85–90°（优先90°），闭合前还会检查真实姿态对应夹角。原抓取阶段到位容差不变。

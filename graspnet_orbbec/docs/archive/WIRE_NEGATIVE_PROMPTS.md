@@ -31,7 +31,7 @@ negative_prompts:
 
 ## 使用现有入口
 
-在 `graspnet_orbbec`工作目录，用实验配置替换现有命令的配置参数：全局 `--config configs/wire_negative_prompts_experimental.yaml`必须放在 `preview`或`recognize`子命令之前。快照、平面、实测高度和工具参数仍按[日常手册](REAL_GRASP_STARTUP.md)提供；本实验不会自动开启相机、运动或使能。
+在 `graspnet_orbbec`工作目录，用实验配置替换现有命令的配置参数：全局 `--config configs/wire_negative_prompts_experimental.yaml`必须放在 `preview`或`recognize`子命令之前。快照、平面、实测高度和工具参数仍按[日常手册](../REAL_GRASP_STARTUP.md)提供；本实验不会自动开启相机、运动或使能。
 
 纯离线测试命令（模拟predictor，无权重和真机要求）：
 

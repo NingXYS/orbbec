@@ -8,7 +8,10 @@ __pycache__/
 build/
 dist/
 .eggs/
+# 运行输出与自动生成的配置备份
 output/
+*_backup_*.json
+*_superseded_*.json
 weights/*.tar
 weights/*.pth
 weights/*.ckpt

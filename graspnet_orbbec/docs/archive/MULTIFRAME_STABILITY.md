@@ -16,9 +16,9 @@ PYTHONNOUSERSITE=1 .conda/bin/python scripts/analyze_wire_sequence.py \
 
 默认参考帧为manifest第一张。可用 `--reference-frame FRAME_ID` 明确选其他帧；ID必须来自该manifest。报告记录原始RGB、时间戳、图片/配对/标定指纹及像素、位姿的同一参考帧ID。参考帧无需包含所有目标：若目标只在其他帧出现，会报告 `absent_in_reference`，要求人工重新选择参考帧。
 
-`--config`指定现有视觉配置。实验稳定性配置单独由 `--stability-config` 指定，默认为 [multiframe_experimental.yaml](../configs/multiframe_experimental.yaml)。检出率0.7、中心4px、边界5px等**只是可配置实验初值，不是安全标准或定位精度**，必须通过真实标注数据评估。
+`--config`指定现有视觉配置。实验稳定性配置单独由 `--stability-config` 指定，默认为 [multiframe_experimental.yaml](../../configs/multiframe_experimental.yaml)。检出率0.7、中心4px、边界5px等**只是可配置实验初值，不是安全标准或定位精度**，必须通过真实标注数据评估。
 
-如需参考帧的离线交界/三维计算，可添加 `--geometry-preview` 及现有手眼参数：`--center-height-mm`、`--support-relation-confirmed`、`--same-installation-confirmed`、`--fixed-plane`、`--base-z-offset-mm`、`--tool`。`--boundary-point X Y`只允许填写这张参考原图上人工确认的交界。安装、平面、高度和工具适用条件仍按[日常手册](REAL_GRASP_STARTUP.md)核实，不默认44mm。
+如需参考帧的离线交界/三维计算，可添加 `--geometry-preview` 及现有手眼参数：`--center-height-mm`、`--support-relation-confirmed`、`--same-installation-confirmed`、`--fixed-plane`、`--base-z-offset-mm`、`--tool`。`--boundary-point X Y`只允许填写这张参考原图上人工确认的交界。安装、平面、高度和工具适用条件仍按[日常手册](../REAL_GRASP_STARTUP.md)核实，不默认44mm。
 
 三维入口只接受物理采集序列，使用该参考帧自身 `capture/`、`robot.json`、`pair.json`，推理后再次验证全序列与manifest未变化。统计框、其他帧的像素和平均位姿都不传入手眼计算。几何结果始终加 `OFFLINE_MULTIFRAME_ANALYSIS_ONLY` 阻断，`planning_allowed=false`、`executable=false`。本工具没有执行选项。
 
@@ -55,4 +55,4 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .conda/bin/python -m pytest tests/test_multifra
 
 测试包含稳定目标、顺序互换、漏检、孤立误检、邻近目标竞争、移动、边界/光照变化、时间异常、实例连续性、参考快照对应、模拟三维拒绝、推理期间文件替换及旧ROI兼容。
 
-本次新增38项测试通过，全项目411项通过；[A/B比较报告](../output/multiframe_validation_20261104_task8/AB_COMPARISON.md)明确区分模拟预测与真实模型在合成输入上的结果。已有相机采集、SAM2/YOLO算法及机械臂源码均未改动。
+本次新增38项测试通过，全项目411项通过；[A/B比较报告](../../output/multiframe_validation_20261104_task8/AB_COMPARISON.md)明确区分模拟预测与真实模型在合成输入上的结果。已有相机采集、SAM2/YOLO算法及机械臂源码均未改动。

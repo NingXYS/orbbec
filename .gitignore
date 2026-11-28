@@ -54,6 +54,8 @@ output/
 *.ply
 *.bag
 *.bag.active
+*_backup_*.json
+*_superseded_*.json
 
 # 模型由下载脚本或本机部署提供，不随源码提交。
 *.pt

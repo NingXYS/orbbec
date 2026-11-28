@@ -48,7 +48,7 @@ source scripts/activate.sh
 python scripts/run_live_gui.py --no-target
 ```
 
-详细参数、保存约定和切回 Gemini 的方法见 [接入说明](DABAI_DC1.md)。本轮未安装系统包、修改 udev/CAN 或提交/推送 Git。
+详细参数、保存约定和切回 Gemini 的方法见 [接入说明](../DABAI_DC1.md)。本轮未安装系统包、修改 udev/CAN 或提交/推送 Git。
 
 ## 16:00 后续点名故障修复
 

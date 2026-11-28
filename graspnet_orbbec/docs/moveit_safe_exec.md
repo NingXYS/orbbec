@@ -82,7 +82,7 @@ python3 /tmp/arm_safe/moveit_two_joint_goals.py \
 
 验收：到达误差 ≤0.5°；发目标到开始执行 ≤2 s；`JOINT_JUMP` 日志应为空。
 
-**任务 3 已收口**（真机双位姿 2026-09-14 通过）。结项说明：[task3_closeout.md](task3_closeout.md)。  
+**任务 3 已收口**（真机双位姿 2026-09-14 通过）。结项说明：[task3_closeout.md](archive/task3_closeout.md)。  
 越限目标的现场演练因控制器占用而推迟，不是硬门槛；本机 `pytest tests/test_moveit_fail_paths.py` 已覆盖失败日志。控制器空闲后若要补演练，只用 `arm/poses_overlimit_plan_only.yaml` 且 **不要** `--execute`。
 
 ---
