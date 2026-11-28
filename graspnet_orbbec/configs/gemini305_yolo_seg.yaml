@@ -76,6 +76,8 @@ wire:
       terminal_conf: 0.45
       terminal_nms_iou: 0.50
       terminal_mask_nms_iou: 0.40
+      terminal_max_hsv_saturation: 60.0
+      terminal_reject_border_px: 3
       wire_mask_nms_iou: 0.45
       wire_mask_nms_containment: 0.70
       half: true

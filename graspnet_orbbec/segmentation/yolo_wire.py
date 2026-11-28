@@ -41,6 +41,9 @@ def filter_and_split_predictions(
     masks,
     names,
     cfg: Config | None = None,
+    *,
+    image_bgr: np.ndarray | None = None,
+    filtered_out: list | None = None,
 ):
     """按类别分别过滤与NMS：端子严格去重，线身保留低置信度重叠片段。"""
     cfg = cfg if cfg is not None else Config()
@@ -64,6 +67,8 @@ def filter_and_split_predictions(
     )
     terminal_nms_iou = float(cfg.get_path("wire.auto.yolo_seg.terminal_nms_iou", 0.50))
     terminal_mask_nms_iou = float(cfg.get_path("wire.auto.yolo_seg.terminal_mask_nms_iou", 0.40))
+    max_term_sat = float(cfg.get_path("wire.auto.yolo_seg.terminal_max_hsv_saturation", 60.0))
+    reject_border_px = int(cfg.get_path("wire.auto.yolo_seg.terminal_reject_border_px", 3))
     terminal_label = cfg.get_path("wire.auto.terminal_label", "线材金属端子")
     wire_nms_iou = float(cfg.get_path("wire.auto.yolo_seg.wire_mask_nms_iou", 0.45))
     wire_nms_contain = float(cfg.get_path("wire.auto.yolo_seg.wire_mask_nms_containment", 0.70))
@@ -82,6 +87,28 @@ def filter_and_split_predictions(
         if cls in terminal_class_ids:
             if conf < terminal_conf or int(mask.sum()) < 6:
                 continue
+            if reject_border_px > 0:
+                tys, txs = np.where(mask)
+                mh, mw = mask.shape
+                if (
+                    int(txs.min()) < reject_border_px
+                    or int(tys.min()) < reject_border_px
+                    or int(txs.max()) >= mw - reject_border_px
+                    or int(tys.max()) >= mh - reject_border_px
+                ):
+                    if filtered_out is not None:
+                        filtered_out.append({"conf": conf, "reason": "terminal_border_truncated"})
+                    continue
+            if image_bgr is not None and max_term_sat > 0:
+                tys, txs = np.where(mask)
+                y0, y1 = int(tys.min()), int(tys.max()) + 1
+                x0, x1 = int(txs.min()), int(txs.max()) + 1
+                hsv_crop = cv2.cvtColor(image_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+                s_med = float(np.median(hsv_crop[mask[y0:y1, x0:x1], 1]))
+                if s_med > max_term_sat:
+                    if filtered_out is not None:
+                        filtered_out.append({"conf": conf, "hsv_s_med": s_med, "reason": "terminal_hsv_saturation_too_high"})
+                    continue
             box = boxes[idx]
             duplicate = False
             for kept_box, _, _, kept_mask, _ in terminal_candidates:
@@ -883,8 +910,10 @@ def predict_yolo_wire_terminal(model, image: np.ndarray, cfg: Config | None = No
     classes = pred.boxes.cls.cpu().numpy().astype(int)
     masks = pred.masks.data.cpu().numpy() > 0.5
 
+    filtered_terminals = []
     detections, terminal_masks, raw_wire_masks, raw_wire_scores = filter_and_split_predictions(
-        boxes, confs, classes, masks, pred.names, cfg
+        boxes, confs, classes, masks, pred.names, cfg,
+        image_bgr=image, filtered_out=filtered_terminals,
     )
 
     subtract_terminals = bool(cfg.get_path("wire.auto.yolo_seg.subtract_terminals", True))
@@ -931,6 +960,7 @@ def predict_yolo_wire_terminal(model, image: np.ndarray, cfg: Config | None = No
             "infer_s": infer_s,
             "half": use_half,
             "raw_detections": int(len(boxes)),
+            "filtered_terminals": filtered_terminals,
             "raw_wire_masks": len(raw_wire_masks),
             "cleaned_wire_components": len(cleaned_masks),
             "terminals_subtracted_px": sub_stats["terminals_subtracted_px"],

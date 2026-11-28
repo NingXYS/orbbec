@@ -12,6 +12,20 @@ def config():
     return json.loads((ROOT / 'config/geometry_policy.json').read_text())
 
 
+def _point_at_arc(points, arc, s):
+    s_clamped = float(np.clip(s, 0.0, arc[-1]))
+    j = int(np.searchsorted(arc, s_clamped, side='left'))
+    if j <= 0:
+        return points[0].copy()
+    if j >= len(points):
+        return points[-1].copy()
+    seg_len = arc[j] - arc[j - 1]
+    if seg_len <= 1e-12:
+        return points[j].copy()
+    frac = (s_clamped - arc[j - 1]) / seg_len
+    return points[j - 1] + frac * (points[j] - points[j - 1])
+
+
 def select_center(path_m, *, anchor_kind, direction, scale_evidence,
                   offset_m=None, existing_offsets=0):
     """path[0] 必须是原始交界且朝绝缘方向；不消费历史派生抓取中心。"""
@@ -33,7 +47,15 @@ def select_center(path_m, *, anchor_kind, direction, scale_evidence,
     j = int(np.searchsorted(arc, distance, side='left'))
     fraction = (distance - arc[j-1]) / lengths[j-1]
     center = points[j-1] + fraction * (points[j] - points[j-1])
-    tangent = (points[j] - points[j-1]) / lengths[j-1]
+    half_window_m = 0.005
+    p_lo = _point_at_arc(points, arc, distance - half_window_m)
+    p_hi = _point_at_arc(points, arc, distance + half_window_m)
+    chord = p_hi - p_lo
+    chord_len = float(np.linalg.norm(chord))
+    if chord_len > 1e-10:
+        tangent = chord / chord_len
+    else:
+        tangent = (points[j] - points[j-1]) / lengths[j-1]
     return dict(center_m=center.tolist(), tangent=tangent.tolist(), offset_m=float(distance),
                 total_length_m=float(arc[-1]), boundary_m=points[0].tolist(),
                 segment_index=j-1, segment_fraction=float(fraction),

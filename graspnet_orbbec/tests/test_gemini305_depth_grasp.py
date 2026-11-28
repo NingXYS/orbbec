@@ -651,3 +651,140 @@ def test_real_00r6_binding_audit():
     assert info["camera_serial"] == "CV2C861000R6"
     assert info["method"] == "TSAI"
     assert info["depth_positioning_enabled"] is True
+
+
+def test_cliff_edge_terminal_bridge_recovers_occlusion_shadow_and_fails_closed():
+    w, h = 320, 240
+    k = np.array([[300.0, 0.0, 160.0], [0.0, 300.0, 120.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    d = np.zeros(8, dtype=np.float64)
+    plane = {"normal_camera": [0.0, 0.0, -1.0], "origin_camera_m": [0.0, 0.0, 0.240]}
+
+    # 桌面 240mm，高台端子 186mm，紧邻高台左侧 70px 处于遮挡阴影读出 235mm 桌面，之后高架线身恢复 200mm
+    depth = np.full((h, w), 0.240, dtype=np.float64)
+    t_mask = np.zeros((h, w), bool)
+    t_mask[115:125, 220:260] = True
+    depth[t_mask] = 0.186
+    owner = np.zeros((h, w), bool)
+    owner[118:123, 60:220] = True
+    depth[119:122, 150:220] = 0.235  # 70px 悬崖盲区
+    depth[119:122, 60:150] = 0.200   # 远端高架线身
+
+    xs = np.arange(220, 60, -1)
+    path_xy = np.column_stack([xs, np.full_like(xs, 120)])
+
+    # 不传 terminal_mask 时仍应按盲区拒收
+    with pytest.raises(ValueError, match="不足或空洞过大"):
+        extract_wire_depth_path(path_xy, depth, k, d, owner_mask=owner, plane=plane, boundary_xy=[220.0, 120.0])
+
+    # 传入 terminal_mask 后应通过端子锚点恢复平滑深度
+    _, z_smooth, diag = extract_wire_depth_path(
+        path_xy, depth, k, d, owner_mask=owner, plane=plane, boundary_xy=[220.0, 120.0], terminal_mask=t_mask
+    )
+    assert diag["terminal_anchor_used"] is True
+    assert 0.185 <= z_smooth[0] <= 0.195
+    assert 0.190 <= z_smooth[40] <= 0.202
+
+    # 若远端也无高架线身且近端为盲区空洞，必须 fail-closed
+    depth_bad = depth.copy()
+    depth_bad[117:124, 150:220] = 0.0
+    depth_bad[117:124, 60:150] = 0.240
+    with pytest.raises(ValueError, match="不足或空洞过大"):
+        extract_wire_depth_path(
+            path_xy, depth_bad, k, d, owner_mask=owner, plane=plane, boundary_xy=[220.0, 120.0], terminal_mask=t_mask
+        )
+
+
+def test_stereo_quantization_step_does_not_trigger_metric_direction_discontinuity():
+    from segmentation.path_validation import build_path_validation
+
+    w, h = 320, 240
+    k = np.array([[600.0, 0.0, 160.0], [0.0, 600.0, 120.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    d = np.zeros(8, dtype=np.float64)
+    plane = {"normal_camera": [0.0, 0.0, -1.0], "origin_camera_m": [0.0, 0.0, 0.240]}
+
+    # 水平线含 2mm 正常双目深度量化台阶（187mm -> 189mm）
+    depth = np.full((h, w), 0.240, dtype=np.float64)
+    owner = np.zeros((h, w), bool)
+    owner[116:125, 60:220] = True
+    depth[116:125, 165:220] = 0.189
+    depth[116:125, 60:165] = 0.187
+
+    image = np.full((h, w, 3), 180, np.uint8)
+    result = analyze_instance_masks(image, [owner], scores=[0.95])
+    cfg = load_config(ROOT / "configs/gemini305.yaml")
+    apply_grasp_policy(result, cfg)
+    cid = confirm_body_boundary(result, [219.0, 120.0], cfg)
+    cand = next(c for c in result.candidates if c["id"] == cid)
+    xyz_m, _, _ = extract_wire_depth_path(
+        cand["inward_path_xy"], depth, k, d, owner_mask=owner, plane=plane, boundary_xy=[219.0, 120.0]
+    )
+    apply_grasp_policy(
+        result, cfg, {cid: [219.0, 120.0]},
+        {cid: {"xyz_m": xyz_m, "plane_normal": plane["normal_camera"]}},
+    )
+    plan = next(p for p in result.grasp_plans if p["candidate_id"] == cid)
+    vpv = build_path_validation(result, cand, plan, xyz_m)
+    assert vpv["passed"] is True, vpv
+
+    # 真实陡峭 3D 跳变（10px 内骤降 50mm）仍必须被 metric_direction_discontinuity 拦截
+    xyz_cliff = xyz_m.copy()
+    xyz_cliff[15:, 2] += 0.050
+    apply_grasp_policy(
+        result, cfg, {cid: [219.0, 120.0]},
+        {cid: {"xyz_m": xyz_cliff, "plane_normal": plane["normal_camera"]}},
+    )
+    plan_bad = next(p for p in result.grasp_plans if p["candidate_id"] == cid)
+    vpv_bad = build_path_validation(result, cand, plan_bad, xyz_cliff)
+    assert "visual_path_metric_direction_discontinuity" in vpv_bad["rejection_reasons"]
+
+
+def test_sunken_stereo_ghost_near_terminal_rejected_and_bridged():
+    from segmentation.phase17_geometry.policy import select_center
+
+    w, h = 320, 240
+    k = np.array([[600.0, 0.0, 160.0], [0.0, 600.0, 120.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    d = np.zeros(8, dtype=np.float64)
+    plane = {"normal_camera": [0.0, 0.0, -1.0], "origin_camera_m": [0.0, 0.0, 0.232]}
+
+    depth = np.full((h, w), 0.232, dtype=np.float64)
+    t_mask = np.zeros((h, w), bool)
+    t_mask[115:125, 220:260] = True
+    depth[t_mask] = 0.190
+
+    owner = np.zeros((h, w), bool)
+    owner[118:123, 60:220] = True
+    # idx 0..6 (x=219..213): true wire 0.189m
+    depth[119:122, 213:220] = 0.189
+    # idx 7..14 (x=212..205): 0.0 dropout
+    depth[119:122, 205:213] = 0.0
+    # idx 15..22 (x=204..197): sunken stereo ghost 0.218m
+    depth[119:122, 197:205] = 0.218
+    # idx 23..27 (x=196..192): 0.0 dropout
+    depth[119:122, 192:197] = 0.0
+    # idx 28..74 (x=191..145): sunken stereo ghost 0.206m
+    depth[119:122, 145:192] = 0.206
+    # idx 75..159 (x=144..60): true wire 0.189m
+    depth[119:122, 60:145] = 0.189
+
+    xs = np.arange(219, 59, -1)
+    path_xy = np.column_stack([xs, np.full_like(xs, 120)])
+
+    # Without terminal_mask, must fail closed
+    with pytest.raises(ValueError):
+        extract_wire_depth_path(
+            path_xy, depth, k, d, owner_mask=owner, plane=plane, boundary_xy=[219.0, 120.0]
+        )
+
+    # With terminal_mask, must reject ghost, bridge via terminal anchor, and yield planar tangent
+    xyz, z_smooth, diag = extract_wire_depth_path(
+        path_xy, depth, k, d, owner_mask=owner, plane=plane, boundary_xy=[219.0, 120.0], terminal_mask=t_mask
+    )
+    assert diag["plane_bleed_rejected"] > 0
+    assert diag["terminal_anchor_used"] is True
+    assert np.all((z_smooth[:50] >= 0.187) & (z_smooth[:50] <= 0.192))
+
+    sel = select_center(
+        xyz, anchor_kind="original_boundary", direction="toward_insulation", scale_evidence="MODEL_DERIVED"
+    )
+    assert abs(sel["tangent"][2]) < 0.15
+    assert sel["segment_index"] >= 25

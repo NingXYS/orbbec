@@ -222,7 +222,7 @@ def fit_depth_support_plane(depth_m, k, d, *, exclude_mask=None, focus_xyxy=None
     }
 
 
-def _reject_elevated_plane_bleed(raw_z, s, z_plane_path, boundary_xy, b_idx):
+def _reject_elevated_plane_bleed(raw_z, s, z_plane_path, boundary_xy, b_idx, *, terminal_depth_m=None):
     """在架空线场景剔除空洞边缘漏入的背景支撑面深度，保留与线身连续的有效段。"""
     n_pts = len(raw_z)
     elev = z_plane_path - raw_z
@@ -240,6 +240,17 @@ def _reject_elevated_plane_bleed(raw_z, s, z_plane_path, boundary_xy, b_idx):
         else:
             win_ref_elev = float(np.median(win_vals))
 
+    if boundary_xy is not None:
+        near_mask = np.isfinite(elev) & (np.abs(s - s[b_idx]) <= 12.0)
+        if int(near_mask.sum()) >= 3:
+            near_elev = float(np.median(elev[near_mask]))
+            if near_elev >= 0.015:
+                win_ref_elev = max(win_ref_elev, near_elev)
+    if terminal_depth_m is not None and np.isfinite(z_plane_path[b_idx]):
+        term_elev = float(z_plane_path[b_idx] - terminal_depth_m)
+        if term_elev >= 0.015:
+            win_ref_elev = max(win_ref_elev, term_elev)
+
     all_ok = elev[np.isfinite(elev)]
     high_all = all_ok[all_ok >= 0.020]
     globally_elevated = high_all.size >= min(20, max(8, all_ok.size // 6))
@@ -248,8 +259,8 @@ def _reject_elevated_plane_bleed(raw_z, s, z_plane_path, boundary_xy, b_idx):
 
     keep = np.zeros(n_pts, dtype=bool)
     if win_ref_elev >= 0.015:
-        seed_floor = max(0.012, win_ref_elev - 0.015)
-        keep[win_ok[elev[win_ok] >= seed_floor]] = True
+        seed_floor = max(0.012, win_ref_elev - 0.012)
+        keep[np.isfinite(elev) & (elev >= seed_floor)] = True
     else:
         keep[np.isfinite(elev) & (elev >= 0.015)] = True
 
@@ -289,6 +300,8 @@ def _corridor_depth_stats(uv, k, d, s, raw_z, valid_mask, boundary_xy, b_idx, of
             g_idx = b_idx + g_rel
         else:
             g_idx = n_pts - 1
+        if abs(float(xyz_tent[g_idx, 2] - xyz_tent[b_idx, 2])) > 0.75 * float(offset_m):
+            raise ValueError('线身近端存在异常深度跳变')
         c_start = max(0, b_idx - 10)
         c_end = min(n_pts, g_idx + 1)
     else:
@@ -318,9 +331,103 @@ def _corridor_depth_stats(uv, k, d, s, raw_z, valid_mask, boundary_xy, b_idx, of
     return z_interp, head_ratio, total_ratio, max_head_gap, grasp_nearest_valid_px
 
 
+def _terminal_anchor_depth(terminal_mask, depth_m, z_plane_ref, min_d, max_d):
+    """提取金属端子表面稳定深度，仅在端子显著高于支撑面时作为悬崖盲区锚点。"""
+    tmask = np.asarray(terminal_mask, dtype=bool)
+    if tmask.shape != depth_m.shape or not tmask.any():
+        return None
+    vals = depth_m[tmask]
+    ok = np.isfinite(vals) & (vals >= min_d) & (vals <= max_d)
+    if np.isfinite(z_plane_ref) and z_plane_ref > 0:
+        ok &= vals <= z_plane_ref + 0.008
+    vals = vals[ok]
+    if vals.size < 30 or (vals.size / max(int(tmask.sum()), 1)) < 0.30:
+        return None
+    q25, med, q75 = np.percentile(vals, [25.0, 50.0, 75.0])
+    iqr = float(q75 - q25)
+    if iqr > 0.008:
+        return None
+    if np.isfinite(z_plane_ref) and z_plane_ref > 0 and (z_plane_ref - float(med)) < 0.015:
+        return None
+    return float(med), iqr, int(vals.size)
+
+
+def _cliff_edge_terminal_bridge(uv, s, depth_m, z_plane_path, raw_z, terminal_mask, b_idx, min_d, max_d):
+    """当高台边缘悬空线身因双目遮挡丢失近端深度时，用端子自身深度与远端高架线身做桥接。"""
+    if terminal_mask is None or z_plane_path is None:
+        return None
+    anchor = _terminal_anchor_depth(terminal_mask, depth_m, float(z_plane_path[b_idx]), min_d, max_d)
+    if anchor is None:
+        return None
+    z_term, term_iqr, term_n = anchor
+
+    h, w = depth_m.shape
+    n_pts = len(uv)
+    bridge_z = raw_z.copy()
+    s0 = float(s[b_idx])
+    elevated_pts = []
+
+    for i in range(b_idx + 1, n_pts):
+        ds = float(s[i] - s0)
+        if ds > 200.0:
+            break
+        zp = float(z_plane_path[i])
+        if not (np.isfinite(zp) and zp > 0):
+            continue
+        z_cur = bridge_z[i]
+        max_dz = min(0.035, 0.010 + 0.00025 * ds)
+        if np.isfinite(z_cur) and (zp - z_cur) >= 0.012 and abs(z_cur - z_term) <= max_dz:
+            elevated_pts.append((ds, i, float(z_cur)))
+
+    far_pts = [p for p in elevated_pts if p[0] >= 15.0]
+    if len(far_pts) < 8:
+        seen = {p[1] for p in elevated_pts}
+        for i in range(b_idx + 1, n_pts):
+            ds = float(s[i] - s0)
+            if ds > 200.0:
+                break
+            if i in seen:
+                continue
+            zp = float(z_plane_path[i])
+            if not (np.isfinite(zp) and zp > 0):
+                continue
+            ci, ri = int(round(uv[i, 0])), int(round(uv[i, 1]))
+            if not (0 <= ci < w and 0 <= ri < h):
+                continue
+            max_dz = min(0.035, 0.008 + 0.00025 * ds)
+            patch = depth_m[max(0, ri - 4):min(h, ri + 5), max(0, ci - 4):min(w, ci + 5)]
+            vals = patch[np.isfinite(patch) & (patch >= min_d) & (patch <= zp - 0.012)]
+            vals = vals[np.abs(vals - z_term) <= max_dz]
+            if vals.size >= 2:
+                z_fg = float(np.percentile(vals, 25.0))
+                bridge_z[i] = z_fg
+                elevated_pts.append((ds, i, z_fg))
+        elevated_pts.sort(key=lambda x: x[0])
+        far_pts = [p for p in elevated_pts if p[0] >= 15.0]
+
+    if len(far_pts) < 8:
+        return None
+    first_ds, _, first_z = far_pts[0]
+    if first_ds > 140.0 or not (-0.012 <= (first_z - z_term) <= 0.035):
+        return None
+
+    bridge_z[b_idx] = z_term
+    valid_bridge = np.isfinite(bridge_z) & (bridge_z > 0)
+    if int(valid_bridge.sum()) < min(8, n_pts):
+        return None
+    z_interp = np.interp(s, s[valid_bridge], bridge_z[valid_bridge])
+    return z_interp, valid_bridge, {
+        'terminal_anchor_used': True,
+        'terminal_depth_m': z_term,
+        'terminal_depth_iqr_m': term_iqr,
+        'terminal_depth_pixels': term_n,
+        'bridge_first_wire_px': float(first_ds),
+    }
+
+
 def extract_wire_depth_path(inward_path_xy, depth_m, k, d, *, owner_mask=None,
                             plane=None, boundary_xy=None, offset_m=0.014,
-                            min_depth_m=0.07, max_depth_m=1.50):
+                            min_depth_m=0.07, max_depth_m=1.50, terminal_mask=None):
     """沿二维中心线提取对齐深度，前景消歧、弧长插值与局部线性平滑后输出三维路径。"""
     uv = np.asarray(inward_path_xy, dtype=float)
     if uv.ndim != 2 or uv.shape[1] != 2 or len(uv) < 2 or not np.isfinite(uv).all():
@@ -390,17 +497,38 @@ def extract_wire_depth_path(inward_path_xy, depth_m, k, d, *, owner_mask=None,
     s = np.r_[0.0, np.linalg.norm(np.diff(uv, axis=0), axis=1).cumsum()]
     plane_bleed_rejected = 0
     if z_plane_path is not None:
-        raw_z, plane_bleed_rejected = _reject_elevated_plane_bleed(raw_z, s, z_plane_path, boundary_xy, b_idx)
+        term_depth_m = None
+        if terminal_mask is not None:
+            term_anchor = _terminal_anchor_depth(terminal_mask, depth, float(z_plane_path[b_idx]), min_d, max_d)
+            if term_anchor is not None:
+                term_depth_m = term_anchor[0]
+        raw_z, plane_bleed_rejected = _reject_elevated_plane_bleed(
+            raw_z, s, z_plane_path, boundary_xy, b_idx, terminal_depth_m=term_depth_m,
+        )
 
     valid_mask = np.isfinite(raw_z) & (raw_z > 0)
-    if int(valid_mask.sum()) < min(8, n_pts):
-        raise ValueError('线身有效对齐深度不足或空洞过大')
+    anchor_diag = {'terminal_anchor_used': False}
+    try:
+        if int(valid_mask.sum()) < min(8, n_pts):
+            raise ValueError('线身有效对齐深度不足或空洞过大')
+        z_interp, head_ratio, total_ratio, max_head_gap, grasp_nearest_valid_px = _corridor_depth_stats(
+            uv, k, d, s, raw_z, valid_mask, boundary_xy, b_idx, offset_m
+        )
+    except ValueError:
+        if terminal_mask is None or boundary_xy is None or z_plane_path is None:
+            raise
+        bridged = _cliff_edge_terminal_bridge(
+            uv, s, depth, z_plane_path, raw_z, terminal_mask, b_idx, min_d, max_d
+        )
+        if bridged is None:
+            raise
+        z_interp, valid_mask, anchor_diag = bridged
+        head_ratio = float(valid_mask[max(0, b_idx - 10):min(n_pts, b_idx + 60)].mean())
+        total_ratio = float(valid_mask.mean())
+        max_head_gap = 0
+        grasp_nearest_valid_px = 0.0
 
-    z_interp, head_ratio, total_ratio, max_head_gap, grasp_nearest_valid_px = _corridor_depth_stats(
-        uv, k, d, s, raw_z, valid_mask, boundary_xy, b_idx, offset_m
-    )
-
-    half = min(7, max(2, n_pts // 4))
+    half = min(14, max(2, n_pts // 4))
     z_smooth = np.empty(n_pts, dtype=float)
     for i in range(n_pts):
         lo = max(0, i - half)
@@ -426,6 +554,7 @@ def extract_wire_depth_path(inward_path_xy, depth_m, k, d, *, owner_mask=None,
         'max_head_gap_px': int(max_head_gap),
         'grasp_nearest_valid_px': grasp_nearest_valid_px,
         'plane_bleed_rejected': int(plane_bleed_rejected),
+        **anchor_diag,
         'z_min_m': float(z_smooth.min()),
         'z_max_m': float(z_smooth.max()),
     }

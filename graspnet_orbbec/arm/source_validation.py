@@ -160,10 +160,24 @@ def execution_source_review(recognition, plan, binding_file=None, *, allow_nomin
                 if not np.allclose(recomputed_plane[key], policy['support_plane'][key], atol=1e-8, rtol=0):
                     raise ValueError('深度支撑平面与重算不一致')
             offset_m = float(plan.get('offset_mm', policy.get('offset_mm', 14))) * 0.001
+            term_mask = None
+            t_pkg = policy.get('terminal_mask_evidence')
+            ev = cand.get('terminal_model_evidence') or []
+            if t_pkg and ev and ev[0].get('id'):
+                th, tw = t_pkg['shape_hw']
+                target_tid = ev[0]['id']
+                for item in t_pkg.get('masks', []):
+                    if item.get('terminal_id') == target_tid:
+                        flat = np.zeros(th * tw, bool)
+                        for start, length in item['runs']:
+                            flat[start:start + length] = True
+                        term_mask = flat.reshape(th, tw)
+                        break
             recomputed_xyz, recomputed_z, _ = extract_wire_depth_path(
                 cand['inward_path_xy'], bridge.depth_m, bundle.k, bundle.d,
                 owner_mask=owner_mask, plane=recomputed_plane,
                 boundary_xy=plan.get('boundary_input_xy'), offset_m=offset_m,
+                terminal_mask=term_mask,
             )
             if not np.allclose(recomputed_z, np.asarray(coordinates['path_depth_z_m'], float), atol=1e-8, rtol=0):
                 raise ValueError('路径对齐深度与磁盘重算不一致')

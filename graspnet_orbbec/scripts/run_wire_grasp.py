@@ -101,6 +101,14 @@ def _try_recognize_via_daemon(args):
         'quiet': bool(args.quiet),
     }
     try:
+        health = daemon_ipc.request(yolo_sock, {'cmd': 'health'}, connect_timeout=0.2, timeout=1.0)
+        if health.get('ok') and health.get('code_fingerprint') != daemon_ipc.yolo_code_fingerprint(ROOT):
+            print(
+                '提示：常驻 yolo_daemon 版本已过期，本次回退本地识别；请重启上位机或运行 scripts/vision_daemons.sh restart',
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
         return daemon_ipc.request(yolo_sock, payload, connect_timeout=0.3, timeout=30.0)
     except OSError:
         return None

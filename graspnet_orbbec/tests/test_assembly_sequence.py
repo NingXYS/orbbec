@@ -330,3 +330,39 @@ def test_speed_limit_covers_interior_spline_peak():
     duration = joints.points[-1].time_from_start
     seconds = duration.sec + duration.nanosec * 1e-9
     assert 1.875 * .02 * .5 / seconds <= .01
+
+
+@pytest.mark.parametrize('execute', [False, True])
+def test_pre_rotation_precedes_cartesian_final_segment(execute):
+    node, motion, report, args = run(execute=execute)
+    motion['stages'].insert(-1, {'name': 'assembly_entry', 'kind': 'joint', 'pose': {}})
+    motion['stages'].insert(-1, {'name': 'assembly_rotate', 'kind': 'cartesian_rot', 'pose': {}})
+    motion['stages'][-1]['final_approach'] = {'direction': -1, 'distance_m': .03, 'pre_rotation_deg': 4.0}
+    runner.run_motion_sequence(node, args, motion, report, lambda: None)
+    moves = [e for e in node.events if e not in ('open', 'close')]
+    assert moves == ['pregrasp', 'grasp', 'lift', 'assembly_entry', 'assembly_rotate', 'assembly']
+    if execute:
+        assert 'assembly_rotate_arrival' in report['feedback_checks']
+
+
+def test_rotate_refuses_non_cartesian_joint_fallback():
+    node, motion, report, args = run(execute=False)
+    motion['stages'].insert(-1, {'name': 'assembly_entry', 'kind': 'joint', 'pose': {}})
+    motion['stages'].insert(-1, {'name': 'assembly_rotate', 'kind': 'joint', 'pose': {}})
+    with pytest.raises(ValueError, match='笛卡尔预旋转轨迹'):
+        runner.run_motion_sequence(node, args, motion, report, lambda: None)
+    assert 'assembly_rotate' not in node.events
+    assert 'assembly' not in node.events
+
+
+@pytest.mark.parametrize('fail', ['assembly_rotate', 'assembly_rotate_arrival'])
+def test_failed_pre_rotation_never_sends_final_line(fail):
+    node, motion, report, args = run(fail=fail)
+    motion['stages'].insert(-1, {'name': 'assembly_entry', 'kind': 'joint', 'pose': {}})
+    motion['stages'].insert(-1, {'name': 'assembly_rotate', 'kind': 'cartesian_rot', 'pose': {}})
+    motion['stages'][-1]['final_approach'] = {'direction': -1, 'distance_m': .03, 'pre_rotation_deg': 4.0}
+    with pytest.raises(RuntimeError):
+        runner.run_motion_sequence(node, args, motion, report, lambda: None)
+    assert node.events[-1] == 'assembly_rotate'
+    assert 'assembly' not in node.events
+    assert node.events.count('open') == 1

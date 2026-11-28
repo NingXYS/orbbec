@@ -381,6 +381,11 @@ class WireHandeyeBridge:
                 self.plane, self.plane_error = None, str(exc)
 
         offset_m = float(cfg.get_path('wire.grasp_policy.offset_mm', 14)) * 0.001
+        term_by_id = {
+            det.get('id'): np.asarray(tmask, dtype=bool)
+            for det, tmask in zip(getattr(result, 'terminal_detections', []), getattr(result, 'terminal_masks', []))
+            if det.get('id') is not None
+        }
         metrics, depth_records, depth_errors = {}, {}, {}
         for candidate in result.candidates:
             cid = candidate['id']
@@ -389,11 +394,14 @@ class WireHandeyeBridge:
                     and not candidate.get('path_ambiguous')):
                 owners = [inst for inst in result.instances if inst.instance_id == candidate.get('instance_id')]
                 owner_mask = owners[0].mask if len(owners) == 1 else None
+                ev = candidate.get('terminal_model_evidence') or []
+                term_mask = term_by_id.get(ev[0].get('id')) if ev else None
                 try:
                     xyz_m, z_smooth, diag = extract_wire_depth_path(
                         path, self.depth_m, self.bundle.k, self.bundle.d,
                         owner_mask=owner_mask, plane=self.plane,
                         boundary_xy=boundaries[cid], offset_m=offset_m,
+                        terminal_mask=term_mask,
                     )
                     metrics[cid] = {'xyz_m': xyz_m, 'plane_normal': self.plane['normal_camera']}
                     depth_records[cid] = (z_smooth, diag)
@@ -480,6 +488,21 @@ class WireHandeyeBridge:
             visual_readiness_by_candidate={p['candidate_id']: p['readiness_blockers'] for p in result.grasp_plans},
             interpretation='SDK软件对齐深度与局部支撑面的基座坐标预览；未检查碰撞/可达性，不能直接下发机器人',
         )
+        if term_by_id:
+            term_masks = []
+            for tid, tmask in term_by_id.items():
+                flat = tmask.reshape(-1).astype(np.uint8)
+                edges = np.diff(np.r_[0, flat, 0].astype(np.int16))
+                starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+                term_masks.append({
+                    'terminal_id': tid,
+                    'runs': [[int(a), int(b - a)] for a, b in zip(starts, ends)],
+                })
+            result.grasp_policy['terminal_mask_evidence'] = {
+                'schema_version': 1,
+                'shape_hw': list(result.mask.shape),
+                'masks': term_masks,
+            }
         from arm.source_validation import snapshot_provenance
         result.grasp_policy['source_provenance'] = snapshot_provenance(self)
         result.grasp_policy['data_origin'] = getattr(self, 'pair', {}).get('data_origin', 'unknown')

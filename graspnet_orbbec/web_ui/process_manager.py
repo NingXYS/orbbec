@@ -571,6 +571,24 @@ class ProcessManager:
         yolo_env["LD_LIBRARY_PATH"] = f"{torch_lib}:{prev_ld}" if prev_ld else torch_lib
 
         yolo_sock = daemon_ipc.sock_path("ORBBEC_YOLO_DAEMON_SOCK", daemon_ipc.YOLO_SOCK)
+        expected_fp = daemon_ipc.yolo_code_fingerprint(self.project_root)
+        try:
+            h = daemon_ipc.request(yolo_sock, {"cmd": "health"}, connect_timeout=0.2, timeout=1.0)
+            if h.get("ok") and h.get("code_fingerprint") != expected_fp:
+                self.append_log("system", "检测到旧版 yolo_daemon 代码指纹过期，正在自动重启...")
+                try:
+                    daemon_ipc.request(yolo_sock, {"cmd": "shutdown"}, connect_timeout=0.2, timeout=1.0)
+                except OSError:
+                    pass
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if not daemon_ipc.healthy(yolo_sock):
+                        break
+                    time.sleep(0.1)
+                self._vision_daemon_procs.pop("yolo_daemon", None)
+        except (OSError, ValueError):
+            pass
+
         if conda_py.is_file():
             _spawn(
                 "yolo_daemon",
@@ -640,7 +658,20 @@ class ProcessManager:
                 self.append_log("system", f"解析标定绑定启动视觉守护失败: {exc}")
 
     def _stop_vision_daemons(self) -> None:
+        from common import daemon_ipc
+
+        sock_map = {
+            "yolo_daemon": daemon_ipc.sock_path("ORBBEC_YOLO_DAEMON_SOCK", daemon_ipc.YOLO_SOCK),
+            "camera_daemon": daemon_ipc.sock_path("ORBBEC_CAMERA_DAEMON_SOCK", daemon_ipc.CAMERA_SOCK),
+            "can_feedback_daemon": daemon_ipc.sock_path("ORBBEC_CAN_DAEMON_SOCK", daemon_ipc.CAN_SOCK),
+        }
         for name, proc in list(self._vision_daemon_procs.items()):
+            sock = sock_map.get(name)
+            if sock:
+                try:
+                    daemon_ipc.request(sock, {"cmd": "shutdown"}, connect_timeout=0.2, timeout=0.5)
+                except (OSError, ValueError):
+                    pass
             if proc.poll() is None:
                 _terminate_process_group(proc, sigint_timeout=2.0, sigterm_timeout=1.5)
             self._vision_daemon_procs.pop(name, None)

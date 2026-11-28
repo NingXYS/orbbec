@@ -663,3 +663,84 @@ def test_yolo_daemon_unix_socket_roundtrip(tmp_path, monkeypatch):
         assert any(p["status"] == "base_frame_preview_ready" for p in reply["ready_plans"])
     finally:
         server.cleanup()
+
+
+def test_terminal_sanity_filter_rejects_high_saturation_and_border():
+    h, w = 120, 200
+    img = np.full((h, w, 3), 200, np.uint8)
+    # 1) 真实银灰金属端子（低饱和度，远离边界）
+    t_real = np.zeros((h, w), bool)
+    t_real[40:50, 80:120] = True
+    img[t_real] = (140, 142, 145)
+    # 2) 红块上误检的高饱和度假端子
+    t_red = np.zeros((h, w), bool)
+    t_red[80:90, 80:120] = True
+    img[t_red] = (40, 50, 180)
+    # 3) 贴近图像边界的截断假端子
+    t_border = np.zeros((h, w), bool)
+    t_border[20:30, 0:30] = True
+    img[t_border] = (140, 142, 145)
+
+    filtered = []
+    dets, tmasks, _, _ = filter_and_split_predictions(
+        boxes_xyxy=[[80, 40, 120, 50], [80, 80, 120, 90], [0, 20, 30, 30]],
+        confidences=[0.80, 0.90, 0.95],
+        class_ids=[1, 1, 1],
+        masks=np.stack([t_real, t_red, t_border]),
+        names={0: "wire", 1: "terminal"},
+        cfg=Config({"wire": {"auto": {"yolo_seg": {"terminal_max_hsv_saturation": 60.0, "terminal_reject_border_px": 3}}}}),
+        image_bgr=img,
+        filtered_out=filtered,
+    )
+    assert len(dets) == 1
+    assert dets[0]["confidence"] == pytest.approx(0.80)
+    assert {f["reason"] for f in filtered} == {"terminal_hsv_saturation_too_high", "terminal_border_truncated"}
+
+
+def test_yolo_daemon_code_fingerprint_and_stale_guard(tmp_path, monkeypatch):
+    from common import daemon_ipc
+    from segmentation.yolo_daemon import YoloRecognitionService
+    from scripts import run_wire_grasp as cli
+    from web_ui.process_manager import ProcessManager
+
+    expected_fp = daemon_ipc.yolo_code_fingerprint(ROOT)
+    assert len(expected_fp) == 16
+
+    # 1) YoloRecognitionService health 返回一致的 code_fingerprint
+    svc = YoloRecognitionService(
+        ROOT / "configs/gemini305_yolo_seg.yaml",
+        model_factory=lambda _w, _c: _FakeYoloModel([], [], [], np.zeros((0, 10, 10), bool)),
+    )
+    assert svc.dispatch({"cmd": "health"})["code_fingerprint"] == expected_fp
+
+    # 2) 模拟旧版过期 yolo_daemon：CLI 应拒绝复用并回退，ProcessManager 应发送 shutdown
+    sock = tmp_path / "stale_yolo.sock"
+    cmds = []
+
+    def stale_dispatch(msg):
+        cmds.append(msg.get("cmd"))
+        if msg.get("cmd") == "health":
+            return {"ok": True, "ready": True, "code_fingerprint": "stale_old"}
+        if msg.get("cmd") == "shutdown":
+            return {"ok": True}
+        return {"ok": False}
+
+    server = daemon_ipc.JsonUnixServer(sock, stale_dispatch)
+    server.serve_in_thread()
+    try:
+        monkeypatch.setenv("ORBBEC_YOLO_DAEMON_SOCK", str(sock))
+        monkeypatch.delenv("ORBBEC_DISABLE_DAEMONS", raising=False)
+        args = cli.parser().parse_args([
+            "recognize", "--snapshot", str(tmp_path), "--out", str(tmp_path / "out"),
+        ])
+        assert cli._try_recognize_via_daemon(args) is None
+        assert "recognize" not in cmds
+
+        pm = ProcessManager(ROOT, enable_ros_bridge=False, enable_vision_daemons=False)
+        monkeypatch.setattr(pm, "_vision_daemon_procs", {})
+        # 仅验证过期检测会下发 shutdown（不实际拉起真实子进程）
+        monkeypatch.setattr("subprocess.Popen", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("stop_spawn")))
+        pm._ensure_vision_daemons_started()
+        assert "shutdown" in cmds
+    finally:
+        server.cleanup()

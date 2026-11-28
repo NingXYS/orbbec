@@ -248,3 +248,53 @@ def test_shift_click_confirms_boundary_without_restarting_segmentation(monkeypat
     assert calls==[True] and shown==[False,True]
     plan=next(p for p in original.grasp_plans if p['boundary_confirmed'])
     assert plan['offset_mm']==14 and plan['status']=='metric_path_required'
+
+
+def test_select_center_smooths_diagonal_pixel_step_tangent():
+    from segmentation.phase17_geometry.policy import select_center
+
+    # Simulate a dense integer-grid skeleton for a ~6 deg sloped wire (dx=0.35mm, dy=0.037mm)
+    # where the 14mm arc point lands on a single 45-degree diagonal pixel step.
+    pts = []
+    dx = 0.00035
+    slope = np.tan(np.deg2rad(6.0))
+    for i in range(120):
+        x = i * dx
+        y = np.round((x * slope) / dx) * dx
+        pts.append([x, y, 0.25])
+    # Force a clear 45-degree diagonal step right around 14mm (index 40 -> 41)
+    pts = np.array(pts, dtype=float)
+    true_dir = np.array([1.0, slope, 0.0])
+    true_dir /= np.linalg.norm(true_dir)
+
+    res = select_center(
+        pts.tolist(),
+        anchor_kind='original_boundary',
+        direction='toward_insulation',
+        scale_evidence='SYNTHETIC',
+        offset_m=0.014,
+    )
+    tangent = np.array(res['tangent'], dtype=float)
+    angle_err_deg = float(np.rad2deg(np.arccos(np.clip(np.dot(tangent, true_dir), -1.0, 1.0))))
+    assert angle_err_deg < 2.0
+
+
+def test_plan_candidate_v2_rejects_steep_out_of_plane_tangent():
+    from segmentation.grasp_policy import plan_candidate_v2
+
+    # Construct a path whose tangent is ~75 deg out of the support plane (|t . n| ~ 0.966)
+    pts_xy = [[100.0 + i, 100.0] for i in range(60)]
+    candidate = {
+        'id': 'A',
+        'inward_path_xy': pts_xy,
+        'path_ambiguous': False,
+    }
+    # 3D path steeply diving into Z (+Z) over just a few pixels
+    path_xyz = [[0.0, 0.0, 0.180 + i * 0.002] for i in range(60)]
+    plan = plan_candidate_v2(
+        candidate,
+        boundary_xy=[100.0, 100.0],
+        path_xyz_m=path_xyz,
+        plane_normal=[0.0, 0.0, -1.0],
+    )
+    assert plan['status'] == 'wire_direction_inconsistent_with_plane'

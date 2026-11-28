@@ -41,6 +41,7 @@ class YoloRecognitionService:
         self.default_weights: str | None = None
         self.device: str | None = None
         self.half: bool = False
+        self.code_fingerprint = daemon_ipc.yolo_code_fingerprint(ROOT)
         self._warmup()
 
     def _resolve_weights(self, cfg) -> Path:
@@ -107,6 +108,7 @@ class YoloRecognitionService:
                 "device": self.device,
                 "half": self.half,
                 "warmup_s": round(self.warmup_s, 3),
+                "code_fingerprint": self.code_fingerprint,
                 "error": self.error,
             }
 

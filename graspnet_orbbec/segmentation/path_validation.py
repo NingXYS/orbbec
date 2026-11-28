@@ -228,15 +228,22 @@ def validate_path_evidence(candidate, plan, evidence):
             turn = float(np.degrees(np.arccos(np.clip((a[good]*b[good]).sum(1)/norm[good], -1, 1))).max()) if good.any() else None
             if turn is None or turn > 75:
                 reasons.append(PREFIX+'direction_discontinuity')
-            a3, b3 = segment_xyz[step:-step]-segment_xyz[:-2*step], segment_xyz[2*step:]-segment_xyz[step:-step]
-            norms3 = np.linalg.norm(a3, axis=1)*np.linalg.norm(b3, axis=1)
-            good3 = norms3 > 1e-15
-            if not good3.any() or np.any(np.degrees(np.arccos(np.clip(
-                    (a3[good3]*b3[good3]).sum(1)/norms3[good3], -1, 1))) > 75):
+            step3 = min(10, (len(segment_xyz) - 1) // 2)
+            if step3 < 1:
+                metric_turn = None
                 reasons.append(PREFIX+'metric_direction_discontinuity')
+            else:
+                a3, b3 = segment_xyz[step3:-step3]-segment_xyz[:-2*step3], segment_xyz[2*step3:]-segment_xyz[step3:-step3]
+                norms3 = np.linalg.norm(a3, axis=1)*np.linalg.norm(b3, axis=1)
+                good3 = norms3 > 1e-15
+                metric_turn = float(np.degrees(np.arccos(np.clip(
+                    (a3[good3]*b3[good3]).sum(1)/norms3[good3], -1, 1))).max()) if good3.any() else None
+                if metric_turn is None or metric_turn > 75:
+                    reasons.append(PREFIX+'metric_direction_discontinuity')
         result['checks'] = {'local_path_samples': len(segment), 'offset_m': selected['offset_m'],
                             'median_width_px': median, 'max_width_px': float(width.max()),
-                            'max_turn_deg': turn, 'branch_nodes': len(branch)}
+                            'max_turn_deg': turn, 'max_metric_turn_deg': metric_turn if step >= 1 else None,
+                            'branch_nodes': len(branch)}
     except (ValueError, KeyError, TypeError, IndexError, OverflowError) as exc:
         reasons.append(PREFIX+'evidence_invalid')
         result['detail'] = str(exc)

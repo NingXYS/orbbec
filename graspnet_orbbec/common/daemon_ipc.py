@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,32 @@ import threading
 CAMERA_SOCK = '/tmp/orbbec_gemini305_daemon.sock'
 CAN_SOCK = '/tmp/orbbec_can_feedback_daemon.sock'
 YOLO_SOCK = '/tmp/orbbec_yolo_daemon.sock'
+
+YOLO_FINGERPRINT_FILES = (
+    'configs/gemini305_yolo_seg.yaml',
+    'segmentation/yolo_daemon.py',
+    'segmentation/yolo_wire.py',
+    'segmentation/automatic.py',
+    'segmentation/wire.py',
+    'segmentation/grasp_policy.py',
+    'segmentation/phase17_geometry/policy.py',
+    'segmentation/path_validation.py',
+    'arm/wire_geometry.py',
+    'arm/handeye_bridge.py',
+    'arm/source_validation.py',
+)
+
+
+def yolo_code_fingerprint(project_root: Path) -> str:
+    """对识别与深度重算链路的关键源码计算短 SHA-256 指纹，用于检测过期常驻服务。"""
+    root = Path(project_root)
+    h = hashlib.sha256()
+    for rel in YOLO_FINGERPRINT_FILES:
+        p = root / rel
+        h.update(rel.encode('utf-8'))
+        if p.is_file():
+            h.update(p.read_bytes())
+    return h.hexdigest()[:16]
 
 
 def sock_path(env_name, default):

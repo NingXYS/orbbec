@@ -66,7 +66,7 @@ def plan_candidate(candidate, boundary_xy, *, offset_mm=10, path_xyz_m=None, pla
             raise ValueError('支撑面法向必须是有限非零三维向量')
         normal /= np.linalg.norm(normal)
         closing = np.cross(normal, tangent)
-        if np.linalg.norm(closing) < 1e-6:
+        if np.linalg.norm(closing) < 0.5:
             return dict(plan, status='wire_direction_inconsistent_with_plane')
         closing /= np.linalg.norm(closing)
         plan.update(closing_direction_camera=closing.tolist(), support_plane_normal=normal.tolist(),
@@ -110,7 +110,7 @@ def plan_candidate_v2(candidate, boundary_xy, *, path_xyz_m=None, plane_normal=N
         if normal.shape!=(3,) or not np.isfinite(normal).all() or np.linalg.norm(normal)<1e-9:
             raise ValueError('支撑面法向必须是有限非零三维向量')
         normal/=np.linalg.norm(normal);closing=np.cross(normal,tangent)
-        if np.linalg.norm(closing)<1e-6:return dict(plan,status='wire_direction_inconsistent_with_plane')
+        if np.linalg.norm(closing)<0.5:return dict(plan,status='wire_direction_inconsistent_with_plane')
         closing/=np.linalg.norm(closing)
         plan.update(closing_direction_camera=closing.tolist(),support_plane_normal=normal.tolist(),
                     status='camera_frame_preview_ready',rejection_reasons=['TERMINAL_CONTOUR_REQUIRED','NOMINAL_TCP_NOT_PHYSICALLY_VERIFIED','PHASE2_BLOCKED'])

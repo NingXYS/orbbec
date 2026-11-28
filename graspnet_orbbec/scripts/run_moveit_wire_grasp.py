@@ -21,8 +21,10 @@ from arm.moveit_wire_adapter import (build_motion_spec, flip_parallel_jaw_stages
                                      load_recognition, write_json_exclusive)
 from arm.handeye_bridge import sha256
 from arm.feedback_safety import MotionAudit, update_joints, require_joints
-from arm.assembly_target import (flange_lever_bounds, limit_flange_speed, load_assembly_target,
-                                 validate_runtime_assembly, validate_y_approach)
+from arm.assembly_target import (apply_base_y_rotation, flange_lever_bounds, limit_flange_speed,
+                                 limit_rotation_speed, load_assembly_target,
+                                 validate_runtime_assembly, validate_y_approach,
+                                 validate_y_rotation)
 from arm.start_pose import (DEFAULT_START_POSE_RELPATH, load_start_pose,
                             validate_runtime_start_pose)
 from arm.grasp_angle import closing_angle_deg, CLOSING_MIN_DEG
@@ -173,7 +175,7 @@ def diagnostic_level(value):
     return int(value)
 
 
-def validate_cartesian_trajectory(solution, stage, *, label='装配笛卡尔轨迹'):
+def validate_cartesian_trajectory(solution, stage, *, label='装配笛卡尔轨迹', expected_start_positions=None):
     trajectory = copy.deepcopy(solution)
     joints = trajectory.joint_trajectory
     if (set(joints.joint_names) != set(stage['joint_names']) or len(joints.points) < 2
@@ -192,9 +194,10 @@ def validate_cartesian_trajectory(solution, stage, *, label='装配笛卡尔轨�
         if previous is not None and np.max(np.abs(np.array(point.positions)-previous)) > 0.1:
             raise ValueError(f'{label}存在大于0.1rad的关节跳变')
         previous = np.array(point.positions)
-    expected = [stage['joint_positions_rad'][stage['joint_names'].index(n)] for n in joints.joint_names]
+    start_ref = stage['joint_positions_rad'] if expected_start_positions is None else expected_start_positions
+    expected = [start_ref[stage['joint_names'].index(n)] for n in joints.joint_names]
     if np.max(np.abs(np.array(joints.points[0].positions)-expected)) > 1e-6:
-        raise ValueError(f'{label}起点不是记录的固定六轴目标')
+        raise ValueError(f'{label}起点不是预期的六轴构型')
     for point in joints.points:
         point.effort = []
     return trajectory, times
@@ -509,7 +512,7 @@ class WireMoveGroup(Node):
 
     def plan_or_execute(self, name, stage, plan_only, start_positions=None, start_is_diff=True):
         self._require_joint_feedback()
-        if stage.get('kind') == 'cartesian_y':
+        if stage.get('kind') in ('cartesian_y', 'cartesian_rot'):
             return self.plan_or_execute_cartesian(stage, plan_only, start_positions)
         started = time.monotonic()
         goal = self._goal(stage, plan_only, start_positions, start_is_diff)
@@ -684,24 +687,171 @@ class WireMoveGroup(Node):
         if (response.error_code.val != MoveItErrorCodes.SUCCESS or not math.isfinite(response.fraction)
                 or response.fraction < 1.0-1e-9):
             raise ValueError(f'装配Y轴直线未完整规划：fraction={response.fraction:.6f}')
-        trajectory = reverse_cartesian_trajectory(response.solution, stage)
-        joints = trajectory.joint_trajectory
-        transforms = [self._assembly_fk(joints.joint_names, point.positions) for point in joints.points]
-        checked = validate_y_approach(transforms, approach['direction'], approach['distance_m'])
-        radii = [runtime['flange_lever_bounds_m'][name] for name in joints.joint_names]
-        speed_bound = limit_flange_speed(joints, radii, float(approach.get('max_speed_m_s', 0.01)))
-        self._assembly_cartesian = trajectory
-        self._cartesian_trajectories['assembly'] = trajectory
+        pre_rotation_deg = float(approach.get('pre_rotation_deg', 0.0))
+        if abs(pre_rotation_deg) < 1e-9:
+            trajectory = reverse_cartesian_trajectory(response.solution, stage)
+            joints = trajectory.joint_trajectory
+            transforms = [self._assembly_fk(joints.joint_names, point.positions) for point in joints.points]
+            checked = validate_y_approach(transforms, approach['direction'], approach['distance_m'])
+            radii = [runtime['flange_lever_bounds_m'][name] for name in joints.joint_names]
+            speed_bound = limit_flange_speed(joints, radii, float(approach.get('max_speed_m_s', 0.01)))
+            self._assembly_cartesian = trajectory
+            self._cartesian_trajectories['assembly'] = trajectory
+            stage['kind'] = 'cartesian_y'
+            stage['cartesian_check'] = dict(checked, max_speed_m_s=speed_bound, speed_check="spline_upper_bound",
+                                             trajectory=message_to_ordereddict(trajectory))
+            entry = copy.deepcopy(stage)
+            entry.update(name='assembly_entry', kind='joint', final_approach=None,
+                         joint_names=list(joints.joint_names),
+                         joint_positions_rad=list(joints.points[0].positions),
+                         T_base_flange=transforms[0].tolist(), pose=transform_to_pose(transforms[0]))
+            entry.pop('cartesian_check', None)
+            return entry
+
+        # 有预旋转时：先从反向直线获得示教姿态入口构型 q_entry，再依次规划预旋转与前向 -Y 直线。
+        ref_trajectory = reverse_cartesian_trajectory(response.solution, stage)
+        ref_joints = ref_trajectory.joint_trajectory
+        q_entry = [float(ref_joints.points[0].positions[ref_joints.joint_names.index(n)])
+                   for n in stage['joint_names']]
+        T_entry = self._assembly_fk(stage['joint_names'], q_entry)
+        if (float(np.linalg.norm(T_entry[:3, 3] - entry_matrix[:3, 3])) > 0.0002
+                or rotation_angle(T_entry[:3, :3], entry_matrix[:3, :3]) > math.radians(0.1)):
+            raise ValueError('装配入口正解与预期入口位姿不一致')
+
+        angle_rad = math.radians(pre_rotation_deg)
+        pivot = approach.get('rotation_pivot', 'flange')
+        tool_transform = stage.get('T_flange_grasp')
+        steps = max(4, math.ceil(abs(pre_rotation_deg) / 0.5))
+        rot_waypoints = [
+            pose_matrix(transform_to_pose(
+                apply_base_y_rotation(T_entry, approach['direction'], angle_rad * k / steps,
+                                      pivot=pivot, tool_transform=tool_transform)
+            ))
+            for k in range(1, steps + 1)
+        ]
+        rot_req = GetCartesianPath.Request()
+        rot_req.header.frame_id = self.args.base_frame
+        rot_req.group_name = self.args.group
+        rot_req.link_name = self.args.tip_link
+        rot_req.start_state.joint_state.name = list(stage['joint_names']) + ['gripper']
+        rot_req.start_state.joint_state.position = list(q_entry) + [0.0]
+        rot_req.waypoints = rot_waypoints
+        rot_req.max_step = 0.001
+        rot_req.jump_threshold = 2.0
+        rot_req.revolute_jump_threshold = 0.1
+        rot_req.avoid_collisions = True
+        rot_req.max_velocity_scaling_factor = self.args.vel
+        rot_req.max_acceleration_scaling_factor = self.args.acc
+        rot_resp = self._call_service(GetCartesianPath, 'compute_cartesian_path', rot_req)
+        if (rot_resp.error_code.val != MoveItErrorCodes.SUCCESS or not math.isfinite(rot_resp.fraction)
+                or rot_resp.fraction < 1.0 - 1e-9):
+            raise ValueError(f'装配预旋转轨迹未完整规划：fraction={rot_resp.fraction:.6f}')
+        rot_traj, _ = validate_cartesian_trajectory(
+            rot_resp.solution, stage, label='装配预旋转笛卡尔轨迹', expected_start_positions=q_entry)
+        rot_joints = rot_traj.joint_trajectory
+        rot_transforms = [self._assembly_fk(rot_joints.joint_names, p.positions) for p in rot_joints.points]
+        rot_checked = validate_y_rotation(
+            rot_transforms, approach['direction'], angle_rad, pivot=pivot, tool_transform=tool_transform)
+        rot_radii = [runtime['flange_lever_bounds_m'][n] for n in rot_joints.joint_names]
+        rot_lin_bound, rot_ang_bound = limit_rotation_speed(
+            rot_joints, rot_radii,
+            float(approach.get('max_speed_m_s', 0.01)),
+            math.radians(float(approach.get('max_angular_speed_deg_s', 5.0))),
+        )
+        self._check_trajectory_state_validity(rot_joints, 0.0, label='装配预旋转')
+        self._cartesian_trajectories['assembly_rotate'] = rot_traj
+        q_after_rot = [float(rot_joints.points[-1].positions[rot_joints.joint_names.index(n)])
+                       for n in stage['joint_names']]
+        T_after_rot = rot_transforms[-1]
+
+        final_matrix = T_after_rot.copy()
+        final_matrix[1, 3] += approach['direction'] * approach['distance_m']
+        lin_req = GetCartesianPath.Request()
+        lin_req.header.frame_id = self.args.base_frame
+        lin_req.group_name = self.args.group
+        lin_req.link_name = self.args.tip_link
+        lin_req.start_state.joint_state.name = list(stage['joint_names']) + ['gripper']
+        lin_req.start_state.joint_state.position = list(q_after_rot) + [0.0]
+        lin_req.waypoints = [pose_matrix(transform_to_pose(final_matrix))]
+        lin_req.max_step = 0.001
+        lin_req.jump_threshold = 2.0
+        lin_req.revolute_jump_threshold = 0.1
+        lin_req.avoid_collisions = True
+        lin_req.max_velocity_scaling_factor = self.args.vel
+        lin_req.max_acceleration_scaling_factor = self.args.acc
+        lin_resp = self._call_service(GetCartesianPath, 'compute_cartesian_path', lin_req)
+        if (lin_resp.error_code.val != MoveItErrorCodes.SUCCESS or not math.isfinite(lin_resp.fraction)
+                or lin_resp.fraction < 1.0 - 1e-9):
+            raise ValueError(f'装配Y轴直线（预旋转后）未完整规划：fraction={lin_resp.fraction:.6f}')
+        lin_traj, _ = validate_cartesian_trajectory(
+            lin_resp.solution, stage, label='装配笛卡尔轨迹', expected_start_positions=q_after_rot)
+        lin_joints = lin_traj.joint_trajectory
+        lin_transforms = [self._assembly_fk(lin_joints.joint_names, p.positions) for p in lin_joints.points]
+        lin_checked = validate_y_approach(lin_transforms, approach['direction'], approach['distance_m'])
+        lin_radii = [runtime['flange_lever_bounds_m'][n] for n in lin_joints.joint_names]
+        lin_speed_bound = limit_flange_speed(lin_joints, lin_radii, float(approach.get('max_speed_m_s', 0.01)))
+        self._check_trajectory_state_validity(lin_joints, 0.0, label='装配直线')
+        self._assembly_cartesian = lin_traj
+        self._cartesian_trajectories['assembly'] = lin_traj
+
+        stage['recorded_joint_positions_rad'] = list(stage['joint_positions_rad'])
+        stage['recorded_T_base_flange'] = copy.deepcopy(stage['T_base_flange'])
+        q_final = [float(lin_joints.points[-1].positions[lin_joints.joint_names.index(n)])
+                   for n in stage['joint_names']]
         stage['kind'] = 'cartesian_y'
-        stage['cartesian_check'] = dict(checked, max_speed_m_s=speed_bound, speed_check="spline_upper_bound",
-                                         trajectory=message_to_ordereddict(trajectory))
+        stage['joint_positions_rad'] = q_final
+        stage['T_base_flange'] = lin_transforms[-1].tolist()
+        stage['pose'] = transform_to_pose(lin_transforms[-1])
+        stage['cartesian_check'] = dict(
+            lin_checked,
+            max_speed_m_s=lin_speed_bound,
+            speed_check='spline_upper_bound',
+            collision_checked_points=len(lin_joints.points),
+            trajectory=message_to_ordereddict(lin_traj),
+        )
+
         entry = copy.deepcopy(stage)
-        entry.update(name='assembly_entry', kind='joint', final_approach=None,
-                     joint_names=list(joints.joint_names),
-                     joint_positions_rad=list(joints.points[0].positions),
-                     T_base_flange=transforms[0].tolist(), pose=transform_to_pose(transforms[0]))
+        entry.update(
+            name='assembly_entry',
+            kind='joint',
+            final_approach=None,
+            joint_names=list(stage['joint_names']),
+            joint_positions_rad=q_entry,
+            T_base_flange=T_entry.tolist(),
+            pose=transform_to_pose(T_entry),
+        )
         entry.pop('cartesian_check', None)
-        return entry
+        entry.pop('recorded_joint_positions_rad', None)
+        entry.pop('recorded_T_base_flange', None)
+
+        rotate = {
+            'name': 'assembly_rotate',
+            'kind': 'cartesian_rot',
+            'joint_names': list(stage['joint_names']),
+            'joint_positions_rad': q_after_rot,
+            'pose': transform_to_pose(T_after_rot),
+            'T_base_flange': T_after_rot.tolist(),
+            'planning_gripper_width_m': stage.get('planning_gripper_width_m', 0.0),
+            'joint_goal_tolerance_rad': stage.get('joint_goal_tolerance_rad', 0.001),
+            'rotation_spec': {
+                'frame_id': 'base_link',
+                'axis': 'y',
+                'direction': int(approach['direction']),
+                'angle_deg': pre_rotation_deg,
+                'pivot': pivot,
+                'max_angular_speed_deg_s': float(approach.get('max_angular_speed_deg_s', 5.0)),
+            },
+            'cartesian_check': dict(
+                rot_checked,
+                max_speed_m_s=rot_lin_bound,
+                max_angular_speed_rad_s=rot_ang_bound,
+                max_angular_speed_deg_s=math.degrees(rot_ang_bound),
+                speed_check='spline_upper_bound',
+                collision_checked_points=len(rot_joints.points),
+                trajectory=message_to_ordereddict(rot_traj),
+            ),
+        }
+        return [entry, rotate]
 
     def prepare_assembly_retract(self, assembly, planning_gripper_width_m):
         approach = assembly.get('final_approach')
@@ -781,15 +931,22 @@ class WireMoveGroup(Node):
         if actual is None or np.max(np.abs(np.array(actual)-expected)) > 0.005:
             raise ValueError(f'{stage_name}直线入口六轴偏差超过0.005rad，拒绝拼接')
         if plan_only:
-            if stage_name == 'assembly_retract':
+            if stage_name in ('assembly_retract', 'assembly_rotate'):
                 width = stage.get('planning_gripper_width_m', self.spec['gripper']['close_width_m'])
-                self._check_trajectory_state_validity(joints, width, label='装配退刀直线')
+                label = '装配退刀直线' if stage_name == 'assembly_retract' else '装配预旋转'
+                self._check_trajectory_state_validity(joints, width, label=label)
         else:
             self._require_joint_feedback(['gripper'])
+            if stage_name == 'assembly_retract':
+                pre_label = '装配退刀直线执行前'
+            elif stage_name == 'assembly_rotate':
+                pre_label = '装配预旋转执行前'
+            else:
+                pre_label = '装配直线执行前'
             self._check_trajectory_state_validity(
                 joints,
                 self._joint_positions['gripper'],
-                label='装配退刀直线执行前' if stage_name == 'assembly_retract' else '装配直线执行前',
+                label=pre_label,
             )
             self._require_safe_diagnostics()
             if stage_name == 'assembly_retract' and getattr(self.args, 'release_after_assembly', False):
@@ -814,7 +971,7 @@ class WireMoveGroup(Node):
             wrapped = self._action_result(
                 handle,
                 self.args.goal_timeout,
-                '装配退刀直线' if stage_name == 'assembly_retract' else '装配直线',
+                '装配退刀直线' if stage_name == 'assembly_retract' else ('装配预旋转' if stage_name == 'assembly_rotate' else '装配直线'),
                 monitor=True,
             )
             if wrapped.status != GoalStatus.STATUS_SUCCEEDED or wrapped.result.error_code.val != MoveItErrorCodes.SUCCESS:
@@ -1079,6 +1236,25 @@ def run_motion_sequence(node, args, spec, report, recheck_source):
                 node.require_held_gripper()
             else:
                 start_positions, start_is_diff = result['final_joint_positions'], False
+        rotate = next((s for s in spec['stages'] if s['name'] == 'assembly_rotate'), None)
+        if rotate is not None:
+            if rotate.get('kind') != 'cartesian_rot':
+                raise ValueError('assembly_rotate 必须使用笛卡尔预旋转轨迹，禁止回退普通关节规划')
+            if args.execute:
+                recheck_source()
+                node._require_safe_diagnostics()
+                node.require_held_gripper()
+                node._motion_audit.attempt('assembly_rotate')
+            rotate_result = node.plan_or_execute(
+                'assembly_rotate', rotate, not args.execute, start_positions, start_is_diff)
+            report['motion_results'].append(rotate_result)
+            if args.execute:
+                report['feedback_checks']['assembly_rotate_arrival'] = node.wait_assembly_arrival(rotate)
+                recheck_source()
+                node._require_safe_diagnostics()
+                node.require_held_gripper()
+            else:
+                start_positions, start_is_diff = rotate_result['final_joint_positions'], False
         if args.execute:
             node._motion_audit.attempt('assembly')
         assembly_result = node.plan_or_execute(
@@ -1250,9 +1426,11 @@ def main():
         if assembly is not None:
             report['feedback_checks']['assembly_runtime_initial'] = node.validate_assembly_goal(assembly)
             if assembly.get('final_approach'):
-                entry = node.prepare_assembly_approach(assembly)
+                prepared = node.prepare_assembly_approach(assembly)
+                pre_stages = prepared if isinstance(prepared, list) else [prepared]
                 assembly_idx = spec['stages'].index(assembly)
-                spec['stages'].insert(assembly_idx, entry)
+                for offset, pre_stage in enumerate(pre_stages):
+                    spec['stages'].insert(assembly_idx + offset, pre_stage)
             print('已启用固定装配转移：抬升后到示教六轴目标；现场路径由操作者测试。')
         if start_pose is not None:
             report['feedback_checks']['return_start_runtime_initial'] = node.validate_start_pose_goal(start_pose)
