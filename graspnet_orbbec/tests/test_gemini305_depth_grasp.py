@@ -20,8 +20,14 @@ from arm import stationary_capture as single
 from arm.handeye_bridge import HandeyeBundle, WireHandeyeBridge, sha256
 from arm.moveit_wire_adapter import build_motion_spec
 from arm.wire_geometry import (
+    build_plane_fused_wire_path,
     extract_wire_depth_path,
     fit_depth_support_plane,
+    fit_tilted_plate_support_plane,
+    fuse_wire_height_over_plane,
+    measure_wire_height_over_plane,
+    normalize_depth_strategy,
+    pixels_on_plane,
     pixels_with_aligned_depth,
 )
 from capture import gemini305, usb_detect
@@ -788,3 +794,242 @@ def test_sunken_stereo_ghost_near_terminal_rejected_and_bridged():
     )
     assert abs(sel["tangent"][2]) < 0.15
     assert sel["segment_index"] >= 25
+
+
+def _synth_tilted_bracket_scene(w=1280, h=800, *, wire_height_m=0.029, wire_dropout=False):
+    """合成倾斜银白安装板 + 上下27mm白色支架(实测间距42mm) + 下方悬空断层 + 上方铝型材 + 垂落线束。"""
+    true_normal = np.array([0.22, -0.35, -1.0], dtype=np.float64)
+    true_normal /= np.linalg.norm(true_normal)
+    true_origin = np.array([0.0, 0.0, 0.28], dtype=np.float64)
+    plane_true = {"normal_camera": true_normal.tolist(), "origin_camera_m": true_origin.tolist()}
+
+    # 基准倾斜银白板深度图
+    depth_plate = _synth_aligned_plane_depth(w, h, K_00R6, D_00R6, true_normal, true_origin)
+    depth = depth_plate.copy()
+
+    # 上方铝型材/顶框（与银白板不同平面）
+    depth[:210, :] = 0.205
+    # 下方悬空断层/地面（远在 0.85m 处，像素面积大于银白板）
+    depth[470:, :] = 0.850
+
+    # 上下两个高 27mm 的白色支架（水平跨越 x=540..700）
+    # 在约 0.28m 处 ~2.2px/mm：上支架 y=275..318，42mm空档 y=318..410，下支架 y=410..468
+    bracket_origin = true_origin + true_normal * 0.027
+    depth_bracket = _synth_aligned_plane_depth(w, h, K_00R6, D_00R6, true_normal, bracket_origin)
+    depth[275:318, 540:700] = depth_bracket[275:318, 540:700]
+    depth[410:468, 540:700] = depth_bracket[410:468, 540:700]
+
+    # 竖直金属端子（y=265..312）与垂落线束（y=312..720，穿过下支架直达下方断层）
+    term_mask = np.zeros((h, w), dtype=bool)
+    term_mask[265:312, 634:646] = True
+    wire_mask = np.zeros((h, w), dtype=bool)
+    wire_mask[312:720, 637:643] = True
+
+    wire_origin = true_origin + true_normal * float(wire_height_m)
+    depth_wire = _synth_aligned_plane_depth(w, h, K_00R6, D_00R6, true_normal, wire_origin)
+    if wire_dropout:
+        depth[wire_mask] = 0.0
+        depth[term_mask] = 0.0
+    else:
+        depth[wire_mask] = depth_wire[wire_mask]
+        depth[term_mask] = depth_wire[term_mask]
+        # 下方悬空段线束也随重力垂入断层更深处
+        depth[470:720, 637:643] = 0.420
+
+    path_xy = np.column_stack([np.full(405, 640.0), np.arange(314.0, 719.0)])
+    cand = {
+        "id": "A",
+        "instance_id": "W001",
+        "inward_path_xy": path_xy.tolist(),
+        "path_ambiguous": False,
+        "terminal_model_evidence": [{"id": "T1", "confidence": 0.92}],
+    }
+    return depth, plane_true, wire_mask, term_mask, cand, [640.0, 314.0]
+
+
+def test_gemini305_yolo_seg_yaml_plane_fused_18mm_config():
+    cfg = load_config(ROOT / "configs/gemini305_yolo_seg.yaml")
+    assert cfg.get_path("wire.grasp_policy.offset_mm") == 18
+    assert cfg.get_path("wire.grasp_policy.along_wire_compensation_mm") == pytest.approx(-6.5)
+    assert cfg.get_path("wire.grasp_policy.gripper_width_along_wire_mm") == pytest.approx(25.0)
+    assert cfg.get_path("wire.grasp_policy.tip_below_wire_mm") == pytest.approx(6.0)
+    strat = normalize_depth_strategy(cfg)
+    assert strat["mode"] == "plane_fused_height"
+    assert strat["nominal_height_mm"] == pytest.approx(27.0)
+    assert strat["height_min_mm"] == pytest.approx(19.0)
+    assert strat["height_max_mm"] == pytest.approx(35.0)
+    assert strat["wire_height_weight"] == pytest.approx(0.5)
+    assert strat["fallback_to_nominal"] is True
+    assert strat["plane_band_along_min_mm"] == pytest.approx(8.0)
+    assert strat["plane_band_along_max_mm"] == pytest.approx(36.0)
+    assert strat["wire_height_along_min_mm"] == pytest.approx(6.0)
+    assert strat["wire_height_along_max_mm"] == pytest.approx(36.0)
+
+
+def test_tilted_plate_band_ignores_white_brackets_top_frame_and_bottom_cliff():
+    depth, plane_true, wire_mask, term_mask, cand, boundary = _synth_tilted_bracket_scene(wire_height_m=0.029)
+    cfg = load_config(ROOT / "configs/gemini305_yolo_seg.yaml")
+    strat = normalize_depth_strategy(cfg)
+    exclude = wire_mask | term_mask
+
+    p1 = fit_tilted_plate_support_plane(
+        depth, K_00R6, D_00R6, [cand], {"A": boundary},
+        exclude_mask=exclude, owner_masks={"W001": wire_mask}, terminal_masks={"T1": term_mask},
+        strategy=strat,
+    )
+    p2 = fit_tilted_plate_support_plane(
+        depth, K_00R6, D_00R6, [cand], {"A": boundary},
+        exclude_mask=exclude, owner_masks={"W001": wire_mask}, terminal_masks={"T1": term_mask},
+        strategy=strat,
+    )
+    assert p1 == p2
+    assert p1["source"] == "sdk_sw_aligned_depth_tilted_plate_band"
+    assert p1["fg_constraint_used"] is True
+    assert abs(p1["fg_height_over_plane_m"] - 0.029) < 0.002
+
+    true_n = np.asarray(plane_true["normal_camera"], float)
+    true_o = np.asarray(plane_true["origin_camera_m"], float)
+    fit_n = np.asarray(p1["normal_camera"], float)
+    fit_o = np.asarray(p1["origin_camera_m"], float)
+    angle_err_deg = float(np.degrees(np.arccos(np.clip(fit_n @ true_n, -1.0, 1.0))))
+    plane_offset_err_m = abs(float((fit_o - true_o) @ true_n))
+    assert angle_err_deg < 0.1
+    assert plane_offset_err_m < 0.0005
+    assert p1["inlier_rms_m"] < 0.001
+
+    # 即使线束与端子完全无深度（盲区），定向带仍应仅拟合银白板而非下方断层或支架
+    depth_drop, _, _, _, _, _ = _synth_tilted_bracket_scene(wire_height_m=0.029, wire_dropout=True)
+    p_drop = fit_tilted_plate_support_plane(
+        depth_drop, K_00R6, D_00R6, [cand], {"A": boundary},
+        exclude_mask=exclude, owner_masks={"W001": wire_mask}, terminal_masks={"T1": term_mask},
+        strategy=strat,
+    )
+    drop_n = np.asarray(p_drop["normal_camera"], float)
+    drop_err_deg = float(np.degrees(np.arccos(np.clip(drop_n @ true_n, -1.0, 1.0))))
+    assert drop_err_deg < 0.1
+
+
+def test_plane_fused_height_scheme_b_fusion_clamping_and_dropout_fallback():
+    cfg = load_config(ROOT / "configs/gemini305_yolo_seg.yaml")
+    strat = normalize_depth_strategy(cfg)
+
+    # 1) 方案B正常融合：实测 29mm + 标称 27mm (alpha=0.5) -> 28mm
+    depth, plane_true, wire_mask, _, cand, boundary = _synth_tilted_bracket_scene(wire_height_m=0.029)
+    xyz, z_s, diag = build_plane_fused_wire_path(
+        cand["inward_path_xy"], depth, K_00R6, D_00R6, plane_true,
+        owner_mask=wire_mask, boundary_xy=boundary, strategy=strat,
+    )
+    assert diag["wire_depth_usable"] is True
+    assert diag["height_source"] == "fused"
+    assert diag["clamped"] is False
+    assert abs(diag["measured_height_m"] - 0.029) < 0.0005
+    assert abs(diag["final_height_m"] - 0.028) < 0.0005
+    # 投影后整条3D路径严格平行银白板，法向高度恒等于 final_height_m
+    n = np.asarray(plane_true["normal_camera"], float)
+    o = np.asarray(plane_true["origin_camera_m"], float)
+    heights = (xyz - o) @ n
+    np.testing.assert_allclose(heights, diag["final_height_m"], atol=1e-9)
+    np.testing.assert_allclose(z_s, xyz[:, 2], atol=1e-12)
+
+    # 2) 限幅保护：过高（50mm -> raw 38.5mm -> 限幅 35mm）与过低（5mm -> raw 16mm -> 限幅 19mm）
+    f_hi = fuse_wire_height_over_plane(0.050, nominal_height_m=0.027, height_min_m=0.019, height_max_m=0.035, wire_height_weight=0.5)
+    assert f_hi["final_height_m"] == pytest.approx(0.035)
+    assert f_hi["clamped"] is True and f_hi["height_source"] == "fused_clamped"
+
+    f_lo = fuse_wire_height_over_plane(0.005, nominal_height_m=0.027, height_min_m=0.019, height_max_m=0.035, wire_height_weight=0.5)
+    assert f_lo["final_height_m"] == pytest.approx(0.019)
+    assert f_lo["clamped"] is True and f_lo["height_source"] == "fused_clamped"
+
+    # 3) 细线深度全缺失 -> 安全回退至 27mm 标称平面高度
+    depth_drop, _, _, _, _, _ = _synth_tilted_bracket_scene(wire_height_m=0.029, wire_dropout=True)
+    xyz_fb, _, diag_fb = build_plane_fused_wire_path(
+        cand["inward_path_xy"], depth_drop, K_00R6, D_00R6, plane_true,
+        owner_mask=wire_mask, boundary_xy=boundary, strategy=strat,
+    )
+    assert diag_fb["wire_depth_usable"] is False
+    assert diag_fb["height_source"] == "plane_fixed_fallback"
+    assert diag_fb["final_height_m"] == pytest.approx(0.027)
+    np.testing.assert_allclose((xyz_fb - o) @ n, 0.027, atol=1e-9)
+
+    # 4) 禁用回退时，深度缺失必须 fail-closed
+    strat_no_fb = dict(strat, fallback_to_nominal=False)
+    with pytest.raises(ValueError, match="未启用标称平面高度回退"):
+        build_plane_fused_wire_path(
+            cand["inward_path_xy"], depth_drop, K_00R6, D_00R6, plane_true,
+            owner_mask=wire_mask, boundary_xy=boundary, strategy=strat_no_fb,
+        )
+
+
+def test_end_to_end_tilted_plate_18mm_scheme_b_and_execution_gates(tmp_path, monkeypatch):
+    bundle, binding_path, snap, tool_path, _, _ = _make_depth_snapshot_bundle(tmp_path)
+    monkeypatch.setattr(single, "helpers", lambda b: PairHelper)
+
+    depth, plane_true, wire_mask, term_mask, _, boundary = _synth_tilted_bracket_scene(wire_height_m=0.029)
+    h, w = depth.shape
+    image = np.full((h, w, 3), 185, dtype=np.uint8)
+    image[wire_mask] = [30, 120, 30]
+    image[term_mask] = [210, 210, 210]
+    assert cv2.imwrite(str(snap / "capture/rgb.png"), image)
+    assert cv2.imwrite(str(snap / "capture/depth.png"), np.rint(depth / 0.0001).astype(np.uint16))
+    pair = json.loads((snap / "pair.json").read_text())
+    pair["image_sha256"] = sha256(snap / "capture/rgb.png")
+    write(snap / "pair.json", pair)
+
+    bridge = WireHandeyeBridge(bundle, snap, installation_confirmed=True, tool_file=tool_path)
+    result = analyze_instance_masks(image, [wire_mask], scores=[0.96])
+    result.terminal_detections = [{"id": "T1", "confidence": 0.92, "bbox_xyxy": [634, 265, 646, 312]}]
+    result.terminal_masks = [term_mask]
+
+    cfg = load_config(ROOT / "configs/gemini305_yolo_seg.yaml")
+    apply_grasp_policy(result, cfg)
+    chosen = confirm_body_boundary(result, [640, 315], cfg)
+    bridge.apply(result, cfg)
+
+    data = result.to_dict()
+    plan = next(p for p in data["grasp_plans"] if p["candidate_id"] == chosen)
+    assert plan["status"] == "base_frame_preview_ready"
+    assert plan["offset_mm"] == 18
+    assert plan["policy_version"] == "wire-v2-total18mm"
+    assert plan["metric_model"] == "sdk_sw_aligned_depth_plane_fused_height"
+    assert plan["coordinate_verification"]["localization_strategy"] == "plane_fused_height"
+    assert plan["readiness_blockers"] == []
+    assert abs(plan["center_height_over_board_m"] - 0.028) < 0.0005
+    assert plan["along_wire_compensation_mm"] == pytest.approx(-6.5)
+    assert plan["effective_offset_mm"] == pytest.approx(11.5)
+    assert plan["selection_v2"]["offset_m"] == pytest.approx(0.0115)
+    assert plan["selection_v2"]["occupancy_along_wire_m"] == pytest.approx(0.025)
+    assert plan["selection_v2"]["near_nominal_m"] == pytest.approx(-0.001)
+    assert plan["selection_v2"]["far_nominal_m"] == pytest.approx(0.024)
+    assert data["grasp_policy"]["along_wire_compensation_mm"] == pytest.approx(-6.5)
+    assert data["grasp_policy"]["gripper_width_along_wire_mm"] == pytest.approx(25.0)
+    assert data["grasp_policy"]["tip_below_wire_mm"] == pytest.approx(6.0)
+
+    # 验证姿态几何：夹爪Z严格垂直倾斜银白板向下，Y严格平行线束，X严格垂直线束(90°)
+    t_base_rgb = np.asarray(plan["coordinate_verification"]["T_base_rgb"], float)
+    t_base_grasp = np.asarray(plan["T_base_grasp"], float)
+    n_base = t_base_rgb[:3, :3] @ np.asarray(plane_true["normal_camera"], float)
+    t_wire_base = t_base_rgb[:3, :3] @ np.asarray(plan["wire_tangent_camera"], float)
+    t_wire_base /= np.linalg.norm(t_wire_base)
+    assert float(np.degrees(np.arccos(np.clip(t_base_grasp[:3, 2] @ (-n_base), -1.0, 1.0)))) < 0.1
+    assert float(np.degrees(np.arccos(np.clip(abs(t_base_grasp[:3, 1] @ t_wire_base), -1.0, 1.0)))) < 0.1
+    assert abs(float(t_base_grasp[:3, 0] @ t_wire_base)) < 1e-6
+
+    spec = build_motion_spec(data, chosen, binding_file=binding_path)
+    assert spec["visual_path_review"]["passed"], spec["visual_path_review"]
+    assert spec["source_review"]["passed"], spec["source_review"]
+    assert spec["closing_angle_review"]["passed"], spec["closing_angle_review"]
+    assert spec["closing_angle_review"]["angle_deg"] > 89.9
+    assert spec["execution_allowed"] is True
+
+    # 篡改融合策略权重或最终高度必须被门控阻断
+    tampered_h = deepcopy(data)
+    next(p for p in tampered_h["grasp_plans"] if p["candidate_id"] == chosen)["center_height_over_board_m"] += 0.003
+    assert build_motion_spec(tampered_h, chosen, binding_file=binding_path)["execution_allowed"] is False
+
+    tampered_w = deepcopy(data)
+    tampered_w["grasp_policy"]["depth_strategy"]["wire_height_weight"] = 0.0
+    assert build_motion_spec(tampered_w, chosen, binding_file=binding_path)["execution_allowed"] is False
+
+    tampered_c = deepcopy(data)
+    tampered_c["grasp_policy"]["along_wire_compensation_mm"] = 0.0
+    assert build_motion_spec(tampered_c, chosen, binding_file=binding_path)["execution_allowed"] is False

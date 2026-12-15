@@ -190,7 +190,7 @@ def build_motion_spec(recognition, candidate_id=None, *, frame_id='base_link',
         raise ValueError('抓取目标仍是支撑面投影，不能用于抓取规划')
     if plan.get('tcp_compensation_applied') is not True:
         raise ValueError('抓取目标没有应用唯一一次工具偏置补偿')
-    if int(plan.get('offset_mm', 0)) <= 0:
+    if float(plan.get('offset_mm', 0)) <= 0:
         raise ValueError('抓取中心后退距离必须为正数毫米')
     if policy.get('support_plane') is None:
         raise ValueError('抓取目标缺少当前画面的米制支撑平面')

@@ -8,8 +8,9 @@ import numpy as np
 from common.paths import ROOT
 from arm.handeye_bridge import (HandeyeBundle, WireHandeyeBridge,
                                 candidates_focus_xyxy, image_digest, read_json, sha256)
-from arm.wire_geometry import (extract_wire_depth_path, fit_depth_support_plane,
-                               grasp_transforms)
+from arm.wire_geometry import (build_plane_fused_wire_path, extract_wire_depth_path,
+                               fit_depth_support_plane, fit_tilted_plate_support_plane,
+                               grasp_transforms, normalize_depth_strategy)
 
 
 SNAPSHOT_FILES = ('capture/rgb.png', 'capture/depth.png', 'capture/camera.json',
@@ -24,6 +25,7 @@ def _decode_instance_masks(package, target_instance_id):
     h, w = shape
     exclude_mask = np.zeros((h, w), bool)
     owner_mask = None
+    owner_map = {}
     for item in package['masks']:
         flat = np.zeros(h * w, bool)
         previous = 0
@@ -35,13 +37,42 @@ def _decode_instance_masks(package, target_instance_id):
             previous = start + length
         mask = flat.reshape(h, w)
         exclude_mask |= mask
-        if item['instance_id'] == target_instance_id:
-            if owner_mask is not None:
-                raise ValueError('实例掩码重复')
+        iid = item['instance_id']
+        if iid in owner_map:
+            raise ValueError('实例掩码重复')
+        owner_map[iid] = mask
+        if iid == target_instance_id:
             owner_mask = mask
     if owner_mask is None:
         raise ValueError('缺少目标实例掩码')
-    return exclude_mask, owner_mask
+    return exclude_mask, owner_mask, owner_map
+
+
+def _decode_terminal_masks(package):
+    if not package:
+        return None, {}
+    shape = package['shape_hw']
+    if (package.get('schema_version') != 1 or not isinstance(shape, list) or len(shape) != 2
+            or any(type(v) is not int or v <= 0 or v > 4096 for v in shape)):
+        raise ValueError('端子掩码尺寸无效')
+    h, w = shape
+    union_mask = np.zeros((h, w), bool)
+    term_map = {}
+    for item in package.get('masks', []):
+        flat = np.zeros(h * w, bool)
+        previous = 0
+        for start, length in item['runs']:
+            if (type(start) is not int or type(length) is not int or start < previous
+                    or length <= 0 or start + length > flat.size):
+                raise ValueError('端子掩码游程无效')
+            flat[start:start + length] = True
+            previous = start + length
+        mask = flat.reshape(h, w)
+        union_mask |= mask
+        tid = item.get('terminal_id')
+        if tid is not None:
+            term_map[tid] = mask
+    return union_mask, term_map
 
 
 def snapshot_provenance(bridge):
@@ -135,50 +166,77 @@ def execution_source_review(recognition, plan, binding_file=None, *, allow_nomin
             if (coordinates.get('metric_mode') != 'sdk_sw_aligned_depth'
                     or policy.get('metric_source') != 'sdk_sw_aligned_depth_with_local_plane'):
                 raise ValueError('深度定位模式合同字段不一致')
+            strategy = normalize_depth_strategy(policy.get('depth_strategy'))
+            recorded_strategy = coordinates.get('localization_strategy', 'wire_depth_direct')
+            if recorded_strategy != strategy['mode']:
+                raise ValueError('深度定位策略与坐标验证字段不一致')
             candidates_all = recognition.get('candidates', [])
             matches = [c for c in candidates_all if c.get('id') == plan.get('candidate_id')]
             if len(matches) != 1:
                 raise ValueError('候选缺失或不唯一')
             cand = matches[0]
-            boundary_ids = {p['candidate_id'] for p in recognition.get('grasp_plans', []) if p.get('boundary_confirmed')}
+            boundaries_map = {
+                p['candidate_id']: p['boundary_input_xy']
+                for p in recognition.get('grasp_plans', [])
+                if p.get('boundary_confirmed')
+            }
+            boundary_ids = set(boundaries_map)
             expected_focus = candidates_focus_xyxy(candidates_all, boundary_ids)
             recorded_focus = coordinates.get('focus_xyxy')
             if (expected_focus is None) != (recorded_focus is None) or (
                     expected_focus is not None and not np.allclose(recorded_focus, expected_focus, atol=1e-9, rtol=0)):
                 raise ValueError('局部支撑面ROI与候选路径不一致')
-            exclude_mask, owner_mask = _decode_instance_masks(policy['instance_mask_evidence'], cand['instance_id'])
-            if plane is None:
-                recomputed_plane = fit_depth_support_plane(
-                    bridge.depth_m, bundle.k, bundle.d,
-                    exclude_mask=exclude_mask, focus_xyxy=expected_focus,
-                )
+            exclude_mask, owner_mask, owner_map = _decode_instance_masks(
+                policy['instance_mask_evidence'], cand['instance_id']
+            )
+            term_union, term_map = _decode_terminal_masks(policy.get('terminal_mask_evidence'))
+            if strategy['mode'] == 'plane_fused_height':
+                plane_exclude = exclude_mask.copy()
+                if term_union is not None:
+                    plane_exclude |= term_union
+                if plane is None:
+                    recomputed_plane = fit_tilted_plate_support_plane(
+                        bridge.depth_m, bundle.k, bundle.d,
+                        candidates_all, boundaries_map,
+                        exclude_mask=plane_exclude,
+                        owner_masks=owner_map,
+                        terminal_masks=term_map,
+                        strategy=strategy,
+                    )
+                else:
+                    recomputed_plane = bridge.plane
             else:
-                recomputed_plane = bridge.plane
+                if plane is None:
+                    recomputed_plane = fit_depth_support_plane(
+                        bridge.depth_m, bundle.k, bundle.d,
+                        exclude_mask=exclude_mask, focus_xyxy=expected_focus,
+                    )
+                else:
+                    recomputed_plane = bridge.plane
             if recomputed_plane is None:
                 raise ValueError('实际快照缺少局部深度支撑平面')
             for key in ('normal_camera', 'origin_camera_m'):
                 if not np.allclose(recomputed_plane[key], policy['support_plane'][key], atol=1e-8, rtol=0):
                     raise ValueError('深度支撑平面与重算不一致')
             offset_m = float(plan.get('offset_mm', policy.get('offset_mm', 14))) * 0.001
-            term_mask = None
-            t_pkg = policy.get('terminal_mask_evidence')
             ev = cand.get('terminal_model_evidence') or []
-            if t_pkg and ev and ev[0].get('id'):
-                th, tw = t_pkg['shape_hw']
-                target_tid = ev[0]['id']
-                for item in t_pkg.get('masks', []):
-                    if item.get('terminal_id') == target_tid:
-                        flat = np.zeros(th * tw, bool)
-                        for start, length in item['runs']:
-                            flat[start:start + length] = True
-                        term_mask = flat.reshape(th, tw)
-                        break
-            recomputed_xyz, recomputed_z, _ = extract_wire_depth_path(
-                cand['inward_path_xy'], bridge.depth_m, bundle.k, bundle.d,
-                owner_mask=owner_mask, plane=recomputed_plane,
-                boundary_xy=plan.get('boundary_input_xy'), offset_m=offset_m,
-                terminal_mask=term_mask,
-            )
+            term_mask = term_map.get(ev[0].get('id')) if (ev and ev[0].get('id')) else None
+            if strategy['mode'] == 'plane_fused_height':
+                recomputed_xyz, recomputed_z, recomputed_diag = build_plane_fused_wire_path(
+                    cand['inward_path_xy'], bridge.depth_m, bundle.k, bundle.d,
+                    recomputed_plane, owner_mask=owner_mask,
+                    boundary_xy=plan.get('boundary_input_xy'), strategy=strategy,
+                )
+                if not np.isclose(recomputed_diag['final_height_m'],
+                                  float(plan.get('center_height_over_board_m')), atol=1e-8, rtol=0):
+                    raise ValueError('融合相对支撑面高度与重算不一致')
+            else:
+                recomputed_xyz, recomputed_z, _ = extract_wire_depth_path(
+                    cand['inward_path_xy'], bridge.depth_m, bundle.k, bundle.d,
+                    owner_mask=owner_mask, plane=recomputed_plane,
+                    boundary_xy=plan.get('boundary_input_xy'), offset_m=offset_m,
+                    terminal_mask=term_mask,
+                )
             if not np.allclose(recomputed_z, np.asarray(coordinates['path_depth_z_m'], float), atol=1e-8, rtol=0):
                 raise ValueError('路径对齐深度与磁盘重算不一致')
             if not np.allclose(recomputed_xyz, np.asarray(plan['visual_path_validation']['evidence']['path_camera_m'], float),

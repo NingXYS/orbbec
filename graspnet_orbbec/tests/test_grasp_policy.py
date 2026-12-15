@@ -298,3 +298,42 @@ def test_plan_candidate_v2_rejects_steep_out_of_plane_tangent():
         plane_normal=[0.0, 0.0, -1.0],
     )
     assert plan['status'] == 'wire_direction_inconsistent_with_plane'
+
+
+def test_plan_candidate_v2_supports_configurable_18mm_offset():
+    from segmentation.grasp_policy import plan_candidate_v2
+
+    pts_xy = [[100.0 + i, 100.0] for i in range(80)]
+    candidate = {'id': 'A', 'inward_path_xy': pts_xy, 'path_ambiguous': False}
+    path_xyz = [[i * 0.0005, 0.0, 0.25] for i in range(80)]
+    plan = plan_candidate_v2(
+        candidate,
+        boundary_xy=[100.0, 100.0],
+        offset_mm=18,
+        path_xyz_m=path_xyz,
+        plane_normal=[0.0, 0.0, -1.0],
+        gripper_width_along_wire_mm=25.0,
+    )
+    assert plan['status'] == 'camera_frame_preview_ready'
+    assert plan['offset_mm'] == 18.0
+    assert plan['policy_version'] == 'wire-v2-total18mm'
+    assert plan['selection_v2']['offset_m'] == pytest.approx(0.018)
+    assert plan['selection_v2']['occupancy_along_wire_m'] == pytest.approx(0.025)
+    assert plan['selection_v2']['near_nominal_m'] == pytest.approx(0.0055)
+    assert plan['selection_v2']['far_nominal_m'] == pytest.approx(0.0305)
+    assert plan['grasp_camera_m'][0] == pytest.approx(0.018)
+
+    comp_plan = plan_candidate_v2(
+        candidate,
+        boundary_xy=[100.0, 100.0],
+        offset_mm=18,
+        path_xyz_m=path_xyz,
+        plane_normal=[0.0, 0.0, -1.0],
+        gripper_width_along_wire_mm=25.0,
+        along_wire_compensation_mm=-5.0,
+    )
+    assert comp_plan['status'] == 'camera_frame_preview_ready'
+    assert comp_plan['offset_mm'] == 18.0
+    assert comp_plan['along_wire_compensation_mm'] == pytest.approx(-5.0)
+    assert comp_plan['effective_offset_mm'] == pytest.approx(13.0)
+    assert comp_plan['grasp_camera_m'][0] == pytest.approx(0.013)

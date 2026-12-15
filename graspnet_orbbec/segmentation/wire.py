@@ -678,7 +678,7 @@ def draw_result(result: WireResult) -> np.ndarray:
         x, y = np.rint(detection['bbox_xyxy'][:2]).astype(int)
         cv2.putText(vis, f"{detection['id']} {detection['confidence']:.2f}", (x + 12, max(15, y - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
-    if result.manual_terminal_annotations or any(p.get('policy_version')=='wire-v2-total14mm' for p in result.grasp_plans):
+    if result.manual_terminal_annotations or any(str(p.get('policy_version', '')).startswith('wire-v2-total') for p in result.grasp_plans):
         from segmentation.grasp_v2_overlay import draw_review
         vis=draw_review(vis,result)
     return vis

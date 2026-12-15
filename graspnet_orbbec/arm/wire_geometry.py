@@ -116,6 +116,7 @@ def pixels_with_aligned_depth(pixels, k, d, depth_z_m):
 
 
 def fit_depth_support_plane(depth_m, k, d, *, exclude_mask=None, focus_xyxy=None,
+                            roi_mask=None, fg_points_camera_m=None, fg_height_range_m=None,
                             min_depth_m=0.07, max_depth_m=1.50,
                             inlier_threshold_m=0.004, min_inliers=300):
     """从对齐深度图确定性拟合局部支撑平面；排除前景掩码并保证法向朝向相机。"""
@@ -130,7 +131,12 @@ def fit_depth_support_plane(depth_m, k, d, *, exclude_mask=None, focus_xyxy=None
             raise ValueError('exclude_mask尺寸与深度图不一致')
         dilated = cv2.dilate(mask.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
         valid = valid & ~dilated
-    if focus_xyxy is not None:
+    if roi_mask is not None:
+        rmask = np.asarray(roi_mask, dtype=bool)
+        if rmask.shape != depth.shape:
+            raise ValueError('roi_mask尺寸与深度图不一致')
+        valid = valid & rmask
+    elif focus_xyxy is not None:
         box = np.asarray(focus_xyxy, dtype=float)
         if box.shape != (4,) or not np.isfinite(box).all():
             raise ValueError('focus_xyxy必须为4个有限数值')
@@ -150,6 +156,15 @@ def fit_depth_support_plane(depth_m, k, d, *, exclude_mask=None, focus_xyxy=None
     uv = np.column_stack([xs[idx], ys[idx]]).astype(float)
     pts = pixels_with_aligned_depth(uv, k, d, depth[ys[idx], xs[idx]])
 
+    fg_pts = None
+    fg_lo = fg_hi = None
+    if fg_points_camera_m is not None and fg_height_range_m is not None:
+        arr = np.asarray(fg_points_camera_m, dtype=float).reshape(-1, 3)
+        if len(arr) > 0 and np.isfinite(arr).all():
+            fg_lo, fg_hi = float(fg_height_range_m[0]), float(fg_height_range_m[1])
+            if np.isfinite(fg_lo) and np.isfinite(fg_hi) and fg_lo <= fg_hi:
+                fg_pts = arr
+
     m = len(pts)
     s1 = max(1, m // 7)
     s2 = max(2, m // 3)
@@ -161,6 +176,10 @@ def fit_depth_support_plane(depth_m, k, d, *, exclude_mask=None, focus_xyxy=None
     best_err_sum = float('inf')
     best_normal = None
     best_origin = None
+    best_fg_count = -1
+    best_fg_err_sum = float('inf')
+    best_fg_normal = None
+    best_fg_origin = None
     for t in range(256):
         i0 = (t * 97) % m
         i1 = (i0 + s1 + (t * 17)) % m
@@ -172,6 +191,8 @@ def fit_depth_support_plane(depth_m, k, d, *, exclude_mask=None, focus_xyxy=None
         if norm < 1e-6:
             continue
         n /= norm
+        if float(n @ pts[i0]) > 0:
+            n = -n
         dist = np.abs((pts - pts[i0]) @ n)
         mask_in = dist <= float(inlier_threshold_m)
         cnt = int(mask_in.sum())
@@ -181,11 +202,28 @@ def fit_depth_support_plane(depth_m, k, d, *, exclude_mask=None, focus_xyxy=None
             best_err_sum = err_sum
             best_normal = n
             best_origin = pts[i0]
-    if best_normal is None or best_count < int(min_inliers):
+        if fg_pts is not None and cnt >= int(min_inliers):
+            h_fg = float(np.median((fg_pts - pts[i0]) @ n))
+            if fg_lo <= h_fg <= fg_hi:
+                if cnt > best_fg_count or (cnt == best_fg_count and err_sum < best_fg_err_sum):
+                    best_fg_count = cnt
+                    best_fg_err_sum = err_sum
+                    best_fg_normal = n
+                    best_fg_origin = pts[i0]
+
+    fg_constraint_used = False
+    if (fg_pts is not None and best_fg_normal is not None
+            and best_fg_count >= int(min_inliers)
+            and best_fg_count >= int(0.25 * max(best_count, 1))):
+        normal = best_fg_normal
+        origin = best_fg_origin
+        fg_constraint_used = True
+    elif best_normal is not None and best_count >= int(min_inliers):
+        normal = best_normal
+        origin = best_origin
+    else:
         raise ValueError('对齐深度无法拟合稳定的局部支撑平面')
 
-    normal = best_normal
-    origin = best_origin
     for _ in range(2):
         inlier_mask = np.abs((pts - origin) @ normal) <= float(inlier_threshold_m)
         if int(inlier_mask.sum()) < int(min_inliers):
@@ -210,7 +248,7 @@ def fit_depth_support_plane(depth_m, k, d, *, exclude_mask=None, focus_xyxy=None
     rms = float(np.sqrt(np.mean(((inliers - origin) @ normal) ** 2)))
     if not np.isfinite(rms) or rms > 0.006:
         raise ValueError('对齐深度无法拟合稳定的局部支撑平面')
-    return {
+    out = {
         'normal_camera': normal.tolist(),
         'origin_camera_m': origin.tolist(),
         'inlier_count': int(inlier_count),
@@ -220,6 +258,527 @@ def fit_depth_support_plane(depth_m, k, d, *, exclude_mask=None, focus_xyxy=None
         'source': 'sdk_sw_aligned_depth_local_plane',
         'depth_used': True,
     }
+    if fg_pts is not None:
+        out['fg_constraint_used'] = bool(fg_constraint_used)
+        out['fg_height_over_plane_m'] = float(np.median((fg_pts - origin) @ normal))
+    return out
+
+
+DEFAULT_PLANE_FUSED_STRATEGY = {
+    'mode': 'plane_fused_height',
+    'nominal_height_mm': 27.0,
+    'height_min_mm': 19.0,
+    'height_max_mm': 35.0,
+    'wire_height_weight': 0.5,
+    'fallback_to_nominal': True,
+    'plane_band_along_min_mm': 8.0,
+    'plane_band_along_max_mm': 36.0,
+    'plane_band_lateral_mm': 120.0,
+    'plane_band_fallback_along_px': [20.0, 110.0],
+    'plane_band_fallback_lateral_px': 240.0,
+    'plane_bracket_clearance_m': 0.012,
+    'plane_max_below_wire_m': 0.065,
+    'wire_height_along_min_mm': 6.0,
+    'wire_height_along_max_mm': 36.0,
+}
+
+
+def normalize_depth_strategy(cfg_or_dict):
+    """解析并校验深度定位策略配置；未配置时保持历史 wire_depth_direct 行为。"""
+    raw = None
+    if cfg_or_dict is None:
+        raw = None
+    elif hasattr(cfg_or_dict, 'get_path'):
+        raw = cfg_or_dict.get_path('wire.grasp_policy.depth_strategy', None)
+    elif isinstance(cfg_or_dict, dict):
+        if 'mode' in cfg_or_dict:
+            raw = cfg_or_dict
+        elif isinstance(cfg_or_dict.get('wire'), dict):
+            raw = (cfg_or_dict.get('wire') or {}).get('grasp_policy', {}).get('depth_strategy')
+    if not raw:
+        return {'mode': 'wire_depth_direct'}
+    if not isinstance(raw, dict):
+        raise ValueError('depth_strategy必须为字典配置')
+    mode = str(raw.get('mode', 'wire_depth_direct'))
+    if mode == 'wire_depth_direct':
+        return {'mode': 'wire_depth_direct'}
+    if mode != 'plane_fused_height':
+        raise ValueError(f'不支持的深度定位策略模式：{mode}')
+    cfg = dict(DEFAULT_PLANE_FUSED_STRATEGY)
+    cfg.update(raw)
+    nominal_mm = float(cfg['nominal_height_mm'])
+    h_min_mm = float(cfg['height_min_mm'])
+    h_max_mm = float(cfg['height_max_mm'])
+    weight = float(cfg['wire_height_weight'])
+    along_min_mm = float(cfg['plane_band_along_min_mm'])
+    along_max_mm = float(cfg['plane_band_along_max_mm'])
+    lateral_mm = float(cfg['plane_band_lateral_mm'])
+    fb_along = [float(v) for v in cfg['plane_band_fallback_along_px']]
+    fb_lat = float(cfg['plane_band_fallback_lateral_px'])
+    bracket_clr_m = float(cfg['plane_bracket_clearance_m'])
+    max_below_m = float(cfg['plane_max_below_wire_m'])
+    wh_min_mm = float(cfg['wire_height_along_min_mm'])
+    wh_max_mm = float(cfg['wire_height_along_max_mm'])
+    if (not all(np.isfinite(v) for v in (
+            nominal_mm, h_min_mm, h_max_mm, weight, along_min_mm, along_max_mm,
+            lateral_mm, fb_lat, bracket_clr_m, max_below_m, wh_min_mm, wh_max_mm))
+            or len(fb_along) != 2 or not all(np.isfinite(v) for v in fb_along)):
+        raise ValueError('depth_strategy包含非有限数值')
+    if not (0.0 <= h_min_mm <= nominal_mm <= h_max_mm <= 150.0):
+        raise ValueError('高度参数须满足 0 <= height_min_mm <= nominal_height_mm <= height_max_mm <= 150')
+    if not (0.0 <= weight <= 1.0):
+        raise ValueError('wire_height_weight必须在[0, 1]范围内')
+    if not (0.0 <= along_min_mm < along_max_mm <= 200.0) or not (10.0 <= lateral_mm <= 500.0):
+        raise ValueError('银白板定向带状采样尺寸无效')
+    if not (0.0 <= fb_along[0] < fb_along[1] <= 1000.0) or not (10.0 <= fb_lat <= 1000.0):
+        raise ValueError('银白板像素回退采样带尺寸无效')
+    if not (0.0 <= bracket_clr_m < max_below_m <= 0.30):
+        raise ValueError('前景与银白板深度分层阈值无效')
+    if not (0.0 <= wh_min_mm < wh_max_mm <= 200.0):
+        raise ValueError('线束高度采样走廊参数无效')
+    return {
+        'mode': 'plane_fused_height',
+        'nominal_height_mm': nominal_mm,
+        'height_min_mm': h_min_mm,
+        'height_max_mm': h_max_mm,
+        'wire_height_weight': weight,
+        'fallback_to_nominal': bool(cfg['fallback_to_nominal']),
+        'plane_band_along_min_mm': along_min_mm,
+        'plane_band_along_max_mm': along_max_mm,
+        'plane_band_lateral_mm': lateral_mm,
+        'plane_band_fallback_along_px': fb_along,
+        'plane_band_fallback_lateral_px': fb_lat,
+        'plane_bracket_clearance_m': bracket_clr_m,
+        'plane_max_below_wire_m': max_below_m,
+        'wire_height_along_min_mm': wh_min_mm,
+        'wire_height_along_max_mm': wh_max_mm,
+    }
+
+
+def _candidate_2d_frame(candidate, boundary_xy=None):
+    """提取交界锚点及沿线/横向二维单位方向（用于定向银白板采样带）。"""
+    path = np.asarray(candidate.get('inward_path_xy', []), dtype=float)
+    if path.ndim != 2 or path.shape[1] != 2 or len(path) < 2 or not np.isfinite(path).all():
+        return None
+    if boundary_xy is not None:
+        b_pt = np.asarray(boundary_xy, dtype=float)
+        if b_pt.shape != (2,) or not np.isfinite(b_pt).all():
+            return None
+        b_idx = int(np.linalg.norm(path - b_pt, axis=1).argmin())
+    else:
+        b_idx = 0
+    anchor = path[b_idx]
+    tail = path[b_idx:]
+    if len(tail) < 2:
+        return None
+    seg_lens = np.linalg.norm(np.diff(tail, axis=0), axis=1)
+    cum = np.r_[0.0, seg_lens.cumsum()]
+    end_rel = min(int(np.searchsorted(cum, 40.0, side='left')), len(tail) - 1)
+    vec = tail[end_rel] - anchor
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-6:
+        vec = tail[-1] - anchor
+        norm = float(np.linalg.norm(vec))
+    if norm < 1e-6:
+        tang = candidate.get('tangent_xy')
+        if tang is None:
+            return None
+        vec = np.asarray(tang, dtype=float)
+        norm = float(np.linalg.norm(vec))
+        if norm < 1e-6:
+            return None
+    t2 = vec / norm
+    u2 = np.array([-t2[1], t2[0]], dtype=float)
+    return anchor, b_idx, t2, u2
+
+
+def _estimate_candidate_fg_point(depth, k, d, candidate, b_idx, *,
+                                 owner_mask=None, terminal_mask=None,
+                                 min_depth_m=0.07, max_depth_m=1.50):
+    """在交界近端线身/端子处估计一个稳健前景三维点，用于抗支架/抗断层平面分层。"""
+    h, w = depth.shape
+    path = np.asarray(candidate.get('inward_path_xy', []), dtype=float)
+    tail = path[b_idx:]
+    seg_lens = np.linalg.norm(np.diff(tail, axis=0), axis=1) if len(tail) >= 2 else np.array([], float)
+    cum = np.r_[0.0, seg_lens.cumsum()]
+    near_end = min(int(np.searchsorted(cum, 100.0, side='left')) + 1, len(tail))
+    sample_mask = np.zeros((h, w), dtype=bool)
+    for pt in tail[:near_end]:
+        ci, ri = int(round(pt[0])), int(round(pt[1]))
+        if 0 <= ci < w and 0 <= ri < h:
+            sample_mask[max(0, ri - 2):min(h, ri + 3), max(0, ci - 2):min(w, ci + 3)] = True
+    if owner_mask is not None:
+        om = np.asarray(owner_mask, dtype=bool)
+        if om.shape == (h, w):
+            sample_mask &= om
+    if terminal_mask is not None:
+        tm = np.asarray(terminal_mask, dtype=bool)
+        if tm.shape == (h, w):
+            sample_mask |= tm
+    valid = sample_mask & np.isfinite(depth) & (depth >= float(min_depth_m)) & (depth <= float(max_depth_m))
+    ys, xs = np.nonzero(valid)
+    if len(xs) < 10:
+        return None, None
+    z_vals = depth[ys, xs]
+    q15 = float(np.percentile(z_vals, 15.0))
+    keep = (z_vals >= q15 - 0.005) & (z_vals <= q15 + 0.012)
+    if int(keep.sum()) < 6:
+        return None, None
+    ys_k, xs_k, zs_k = ys[keep], xs[keep], z_vals[keep]
+    if len(xs_k) > 256:
+        sel = np.linspace(0, len(xs_k) - 1, 256, dtype=int)
+        ys_k, xs_k, zs_k = ys_k[sel], xs_k[sel], zs_k[sel]
+    uv = np.column_stack([xs_k, ys_k]).astype(float)
+    pts3 = pixels_with_aligned_depth(uv, k, d, zs_k)
+    fg_pt = np.median(pts3, axis=0)
+    return fg_pt, float(np.median(zs_k))
+
+
+def fit_tilted_plate_support_plane(depth_m, k, d, candidates, boundaries=None, *,
+                                   exclude_mask=None, owner_masks=None, terminal_masks=None,
+                                   strategy=None, min_depth_m=0.07, max_depth_m=1.50,
+                                   inlier_threshold_m=0.004, min_inliers=300):
+    """在两支架之间的定向银白板采样带内在线拟合倾斜安装台平面，避开白色支架与下方断层。"""
+    depth = np.asarray(depth_m, dtype=float)
+    if depth.ndim != 2:
+        raise ValueError('对齐深度图必须为二维矩阵')
+    h, w = depth.shape
+    strat = normalize_depth_strategy(strategy)
+    if strat['mode'] != 'plane_fused_height':
+        strat = normalize_depth_strategy({'mode': 'plane_fused_height'})
+    boundaries = boundaries or {}
+    owner_masks = owner_masks or {}
+    terminal_masks = terminal_masks or {}
+
+    selected = [
+        c for c in candidates
+        if c.get('id') in boundaries and len(c.get('inward_path_xy', [])) >= 2
+    ]
+    if not selected:
+        selected = [c for c in candidates if len(c.get('inward_path_xy', [])) >= 2]
+    selected = sorted(selected, key=lambda c: str(c.get('id', '')))
+    if not selected:
+        raise ValueError('缺少有效线材候选，无法构建倾斜安装板采样带')
+
+    k_arr = np.asarray(k, dtype=float)
+    f_px = 0.5 * (float(k_arr[0, 0]) + float(k_arr[1, 1]))
+    nominal_m = strat['nominal_height_mm'] * 0.001
+    along_min_m = strat['plane_band_along_min_mm'] * 0.001
+    along_max_m = strat['plane_band_along_max_mm'] * 0.001
+    lateral_m = strat['plane_band_lateral_mm'] * 0.001
+    fb_a0, fb_a1 = strat['plane_band_fallback_along_px']
+    fb_lat = strat['plane_band_fallback_lateral_px']
+
+    dilated_excl = np.zeros((h, w), dtype=bool)
+    if exclude_mask is not None:
+        em = np.asarray(exclude_mask, dtype=bool)
+        if em.shape != (h, w):
+            raise ValueError('exclude_mask尺寸与深度图不一致')
+        dilated_excl = cv2.dilate(em.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
+
+    roi_mask = np.zeros((h, w), dtype=np.uint8)
+    fg_points = []
+    band_polygons = []
+    scale_sources = []
+
+    for cand in selected:
+        cid = cand.get('id')
+        frame = _candidate_2d_frame(cand, boundaries.get(cid))
+        if frame is None:
+            continue
+        anchor, b_idx, t2, u2 = frame
+        om = owner_masks.get(cand.get('instance_id'))
+        ev = cand.get('terminal_model_evidence') or []
+        tm = terminal_masks.get(ev[0].get('id')) if ev else None
+        fg_pt, z_fg = _estimate_candidate_fg_point(
+            depth, k, d, cand, b_idx,
+            owner_mask=om, terminal_mask=tm,
+            min_depth_m=min_depth_m, max_depth_m=max_depth_m,
+        )
+        if fg_pt is not None:
+            fg_points.append(fg_pt)
+
+        if z_fg is not None and np.isfinite(z_fg) and z_fg > 0:
+            z_plate_est = z_fg + nominal_m
+            px_per_m = f_px / z_plate_est
+            a0 = float(np.clip(along_min_m * px_per_m, 4.0, 0.8 * max(h, w)))
+            a1 = float(np.clip(along_max_m * px_per_m, a0 + 12.0, 0.9 * max(h, w)))
+            lat = float(np.clip(lateral_m * px_per_m, 40.0, max(h, w)))
+            scale_sources.append('fg_depth')
+        else:
+            fb_corners = np.array([
+                anchor + fb_a0 * t2 - fb_lat * u2,
+                anchor + fb_a1 * t2 - fb_lat * u2,
+                anchor + fb_a1 * t2 + fb_lat * u2,
+                anchor + fb_a0 * t2 + fb_lat * u2,
+            ], dtype=float)
+            fb_mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillConvexPoly(fb_mask, np.rint(fb_corners).astype(np.int32), 1)
+            fb_valid = (fb_mask > 0) & ~dilated_excl & np.isfinite(depth) & (depth >= min_depth_m) & (depth <= max_depth_m)
+            fb_zs = depth[fb_valid]
+            if fb_zs.size >= 100:
+                z_plate_est = float(np.percentile(fb_zs, 30.0))
+                px_per_m = f_px / z_plate_est
+                a0 = float(np.clip(along_min_m * px_per_m, 4.0, 0.8 * max(h, w)))
+                a1 = float(np.clip(along_max_m * px_per_m, a0 + 12.0, 0.9 * max(h, w)))
+                lat = float(np.clip(lateral_m * px_per_m, 40.0, max(h, w)))
+                scale_sources.append('band_near_percentile')
+            else:
+                a0, a1, lat = fb_a0, fb_a1, fb_lat
+                scale_sources.append('pixel_fallback')
+
+        corners = np.array([
+            anchor + a0 * t2 - lat * u2,
+            anchor + a1 * t2 - lat * u2,
+            anchor + a1 * t2 + lat * u2,
+            anchor + a0 * t2 + lat * u2,
+        ], dtype=float)
+        cv2.fillConvexPoly(roi_mask, np.rint(corners).astype(np.int32), 1)
+        band_polygons.append({
+            'candidate_id': cid,
+            'corners_xy': corners.tolist(),
+            'along_px': [a0, a1],
+            'lateral_px': lat,
+        })
+
+    if not band_polygons:
+        raise ValueError('无法构建倾斜安装板定向采样带')
+
+    plane = fit_depth_support_plane(
+        depth, k, d,
+        exclude_mask=exclude_mask,
+        roi_mask=(roi_mask > 0),
+        fg_points_camera_m=fg_points if fg_points else None,
+        fg_height_range_m=(strat['plane_bracket_clearance_m'], strat['plane_max_below_wire_m']),
+        min_depth_m=min_depth_m,
+        max_depth_m=max_depth_m,
+        inlier_threshold_m=inlier_threshold_m,
+        min_inliers=min_inliers,
+    )
+    plane['source'] = 'sdk_sw_aligned_depth_tilted_plate_band'
+    plane['roi_band_polygons'] = band_polygons
+    plane['roi_scale_sources'] = scale_sources
+    plane['roi_pixel_count'] = int((roi_mask > 0).sum())
+    return plane
+
+
+def measure_wire_height_over_plane(inward_path_xy, depth_m, k, d, plane, *,
+                                   owner_mask=None, boundary_xy=None,
+                                   nominal_height_m=0.027, along_min_m=0.006, along_max_m=0.036,
+                                   height_min_m=0.019, height_max_m=0.035,
+                                   min_valid_samples=8, min_depth_m=0.07, max_depth_m=1.50):
+    """在两支架之间的夹持走廊内读取线束相对当前倾斜平面的法向高度。"""
+    uv = np.asarray(inward_path_xy, dtype=float)
+    if uv.ndim != 2 or uv.shape[1] != 2 or len(uv) < 2 or not np.isfinite(uv).all():
+        raise ValueError('路径必须为至少两点的有限Nx2像素')
+    depth = np.asarray(depth_m, dtype=float)
+    if depth.ndim != 2:
+        raise ValueError('对齐深度图必须为二维矩阵')
+    h, w = depth.shape
+    mask_arr = None
+    if owner_mask is not None:
+        mask_arr = np.asarray(owner_mask, dtype=bool)
+        if mask_arr.shape != depth.shape:
+            raise ValueError('owner_mask尺寸与深度图不一致')
+    normal = np.asarray(plane['normal_camera'], dtype=float)
+    origin = np.asarray(plane['origin_camera_m'], dtype=float)
+    if normal.shape != (3,) or origin.shape != (3,) or abs(np.linalg.norm(normal) - 1.0) > 1e-6:
+        raise ValueError('支撑平面参数无效')
+
+    b_idx = 0
+    if boundary_xy is not None:
+        b_pt = np.asarray(boundary_xy, dtype=float)
+        if b_pt.shape != (2,) or not np.isfinite(b_pt).all():
+            raise ValueError('交界位置必须是有限原图像素坐标')
+        b_idx = int(np.linalg.norm(uv - b_pt, axis=1).argmin())
+
+    xyz_nom = pixels_on_plane(uv, k, d, plane, float(nominal_height_m))
+    tail_nom = xyz_nom[b_idx:]
+    seg_m = np.linalg.norm(np.diff(tail_nom, axis=0), axis=1) if len(tail_nom) >= 2 else np.array([], float)
+    cum_m = np.r_[0.0, seg_m.cumsum()]
+    corridor_rel = np.flatnonzero((cum_m >= float(along_min_m)) & (cum_m <= float(along_max_m)))
+    if len(corridor_rel) == 0:
+        corridor_rel = np.flatnonzero(cum_m <= float(along_max_m))
+    corridor_idx = b_idx + corridor_rel
+
+    rays2 = cv2.undistortPoints(uv.reshape(-1, 1, 2), np.asarray(k, float), np.asarray(d, float)).reshape(-1, 2)
+    rays3 = np.c_[rays2, np.ones(len(rays2))]
+
+    min_d, max_d = float(min_depth_m), float(max_depth_m)
+    # 高于银白板但滤除背景渗透（底板处 h≈0）和异常前飘飞点
+    bleed_floor_m = max(0.008, float(height_min_m) - 0.010)
+    ceiling_m = float(height_max_m) + 0.025
+    measured_heights = []
+    bleed_rejected = 0
+    outlier_rejected = 0
+
+    for i in corridor_idx:
+        ci, ri = int(round(uv[i, 0])), int(round(uv[i, 1]))
+        if not (0 <= ci < w and 0 <= ri < h):
+            continue
+        x0, x1 = max(0, ci - 2), min(w, ci + 3)
+        y0, y1 = max(0, ri - 2), min(h, ri + 3)
+        patch = depth[y0:y1, x0:x1]
+        valid_patch = np.isfinite(patch) & (patch >= min_d) & (patch <= max_d)
+        if mask_arr is not None:
+            vals = patch[valid_patch & mask_arr[y0:y1, x0:x1]]
+            if vals.size == 0:
+                cx0, cx1 = max(0, ci - 1), min(w, ci + 2)
+                cy0, cy1 = max(0, ri - 1), min(h, ri + 2)
+                p3 = depth[cy0:cy1, cx0:cx1]
+                vals = p3[np.isfinite(p3) & (p3 >= min_d) & (p3 <= max_d)]
+        else:
+            vals = patch[valid_patch]
+        if vals.size == 0:
+            continue
+        # 将当前像素邻域深度沿射线转换为相对倾斜平面的法向高度 h = (ray * z - origin) @ normal
+        r_dot_n = float(rays3[i] @ normal)
+        o_dot_n = float(origin @ normal)
+        h_patch = r_dot_n * vals - o_dot_n
+        if float(h_patch.max() - h_patch.min()) > 0.006:
+            fg_cut = float(np.percentile(h_patch, 65.0)) - 0.004
+            fg_h = h_patch[h_patch >= fg_cut]
+            if fg_h.size > 0:
+                h_patch = fg_h
+        h_med = float(np.median(h_patch))
+        if h_med < bleed_floor_m:
+            bleed_rejected += 1
+            continue
+        if h_med > ceiling_m:
+            outlier_rejected += 1
+            continue
+        measured_heights.append(h_med)
+
+    corridor_total = int(len(corridor_idx))
+    valid_count = int(len(measured_heights))
+    req_samples = min(int(min_valid_samples), max(3, corridor_total // 2)) if corridor_total > 0 else int(min_valid_samples)
+    if valid_count < req_samples:
+        return None, {
+            'corridor_samples': corridor_total,
+            'valid_samples': valid_count,
+            'required_samples': int(req_samples),
+            'plane_bleed_rejected': int(bleed_rejected),
+            'outlier_rejected': int(outlier_rejected),
+            'measured_height_m': None,
+            'measured_iqr_m': None,
+            'wire_depth_usable': False,
+            'fallback_reason': 'insufficient_valid_wire_samples',
+        }
+    arr = np.asarray(measured_heights, dtype=float)
+    q25, med, q75 = np.percentile(arr, [25.0, 50.0, 75.0])
+    iqr = float(q75 - q25)
+    if iqr > 0.012:
+        return None, {
+            'corridor_samples': corridor_total,
+            'valid_samples': valid_count,
+            'required_samples': int(req_samples),
+            'plane_bleed_rejected': int(bleed_rejected),
+            'outlier_rejected': int(outlier_rejected),
+            'measured_height_m': float(med),
+            'measured_iqr_m': iqr,
+            'wire_depth_usable': False,
+            'fallback_reason': 'wire_height_iqr_too_large',
+        }
+    return float(med), {
+        'corridor_samples': corridor_total,
+        'valid_samples': valid_count,
+        'required_samples': int(req_samples),
+        'plane_bleed_rejected': int(bleed_rejected),
+        'outlier_rejected': int(outlier_rejected),
+        'measured_height_m': float(med),
+        'measured_iqr_m': iqr,
+        'measured_min_m': float(arr.min()),
+        'measured_max_m': float(arr.max()),
+        'wire_depth_usable': True,
+        'fallback_reason': None,
+    }
+
+
+def fuse_wire_height_over_plane(measured_height_m, *, nominal_height_m=0.027,
+                                height_min_m=0.019, height_max_m=0.035,
+                                wire_height_weight=0.5, fallback_to_nominal=True):
+    """将线束实测高度与银白板标称高度按权重融合并做安全限幅。"""
+    nom = float(nominal_height_m)
+    h_lo, h_hi = float(height_min_m), float(height_max_m)
+    alpha = float(wire_height_weight)
+    if not (np.isfinite(nom) and np.isfinite(h_lo) and np.isfinite(h_hi) and np.isfinite(alpha)):
+        raise ValueError('高度融合参数必须为有限实数')
+    if not (0.0 <= h_lo <= nom <= h_hi) or not (0.0 <= alpha <= 1.0):
+        raise ValueError('高度融合范围或权重无效')
+    if measured_height_m is None or not np.isfinite(float(measured_height_m)):
+        if not fallback_to_nominal:
+            raise ValueError('线束有效深度不足，且未启用标称平面高度回退')
+        final_h = float(np.clip(nom, h_lo, h_hi))
+        return {
+            'final_height_m': final_h,
+            'raw_fused_height_m': nom,
+            'nominal_height_m': nom,
+            'measured_height_m': None,
+            'wire_height_weight': alpha,
+            'clamped': False,
+            'height_source': 'plane_fixed_fallback',
+        }
+    meas = float(measured_height_m)
+    raw = (1.0 - alpha) * nom + alpha * meas
+    final_h = float(np.clip(raw, h_lo, h_hi))
+    clamped = abs(final_h - raw) > 1e-12
+    if alpha <= 0.0:
+        source = 'plane_fixed'
+    elif alpha >= 1.0:
+        source = 'wire_measured_clamped' if clamped else 'wire_measured'
+    else:
+        source = 'fused_clamped' if clamped else 'fused'
+    return {
+        'final_height_m': final_h,
+        'raw_fused_height_m': float(raw),
+        'nominal_height_m': nom,
+        'measured_height_m': meas,
+        'wire_height_weight': alpha,
+        'clamped': bool(clamped),
+        'height_source': source,
+    }
+
+
+def build_plane_fused_wire_path(inward_path_xy, depth_m, k, d, plane, *,
+                                owner_mask=None, boundary_xy=None, strategy=None,
+                                min_depth_m=0.07, max_depth_m=1.50):
+    """结合倾斜银白板平面与线束实测高度，将二维中心线投影到等高工作面生成三维路径。"""
+    strat = normalize_depth_strategy(strategy)
+    if strat['mode'] != 'plane_fused_height':
+        strat = normalize_depth_strategy({'mode': 'plane_fused_height'})
+    nominal_m = strat['nominal_height_mm'] * 0.001
+    h_min_m = strat['height_min_mm'] * 0.001
+    h_max_m = strat['height_max_mm'] * 0.001
+    measured_m, meas_diag = measure_wire_height_over_plane(
+        inward_path_xy, depth_m, k, d, plane,
+        owner_mask=owner_mask,
+        boundary_xy=boundary_xy,
+        nominal_height_m=nominal_m,
+        along_min_m=strat['wire_height_along_min_mm'] * 0.001,
+        along_max_m=strat['wire_height_along_max_mm'] * 0.001,
+        height_min_m=h_min_m,
+        height_max_m=h_max_m,
+        min_depth_m=min_depth_m,
+        max_depth_m=max_depth_m,
+    )
+    fusion = fuse_wire_height_over_plane(
+        measured_m,
+        nominal_height_m=nominal_m,
+        height_min_m=h_min_m,
+        height_max_m=h_max_m,
+        wire_height_weight=strat['wire_height_weight'],
+        fallback_to_nominal=strat['fallback_to_nominal'],
+    )
+    xyz_m = pixels_on_plane(inward_path_xy, k, d, plane, fusion['final_height_m'])
+    z_smooth = xyz_m[:, 2].copy()
+    diag = {
+        'strategy_mode': 'plane_fused_height',
+        **meas_diag,
+        **fusion,
+        'z_min_m': float(z_smooth.min()),
+        'z_max_m': float(z_smooth.max()),
+    }
+    return xyz_m, z_smooth, diag
 
 
 def _reject_elevated_plane_bleed(raw_z, s, z_plane_path, boundary_xy, b_idx, *, terminal_depth_m=None):

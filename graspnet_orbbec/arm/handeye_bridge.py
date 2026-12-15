@@ -8,9 +8,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from arm.wire_geometry import (board_plane, extract_wire_depth_path,
-                               fit_depth_support_plane, flange_transform,
-                               grasp_transforms, pixels_on_plane, rigid_transform)
+from arm.wire_geometry import (board_plane, build_plane_fused_wire_path,
+                               extract_wire_depth_path, fit_depth_support_plane,
+                               fit_tilted_plate_support_plane, flange_transform,
+                               grasp_transforms, normalize_depth_strategy,
+                               pixels_on_plane, rigid_transform)
 from common.paths import ROOT
 from segmentation.grasp_policy import apply_grasp_policy
 
@@ -366,26 +368,55 @@ class WireHandeyeBridge:
     def _apply_aligned_depth(self, result, cfg):
         boundaries = {p['candidate_id']: p['boundary_input_xy'] for p in result.grasp_plans
                       if p.get('boundary_confirmed')}
-        exclude_mask = np.asarray(result.mask, dtype=bool).copy()
-        for inst in result.instances:
-            exclude_mask |= np.asarray(inst.mask, dtype=bool)
-        focus_xyxy = candidates_focus_xyxy(result.candidates, set(boundaries))
-        if getattr(self, 'source_plane', None) is None:
-            try:
-                self.plane = fit_depth_support_plane(
-                    self.depth_m, self.bundle.k, self.bundle.d,
-                    exclude_mask=exclude_mask, focus_xyxy=focus_xyxy,
-                )
-                self.plane_error = None
-            except ValueError as exc:
-                self.plane, self.plane_error = None, str(exc)
-
-        offset_m = float(cfg.get_path('wire.grasp_policy.offset_mm', 14)) * 0.001
+        strategy = normalize_depth_strategy(cfg)
+        use_plane_fused = strategy['mode'] == 'plane_fused_height'
         term_by_id = {
             det.get('id'): np.asarray(tmask, dtype=bool)
             for det, tmask in zip(getattr(result, 'terminal_detections', []), getattr(result, 'terminal_masks', []))
             if det.get('id') is not None
         }
+        owner_masks = {
+            inst.instance_id: np.asarray(inst.mask, dtype=bool)
+            for inst in result.instances
+        }
+        focus_xyxy = candidates_focus_xyxy(result.candidates, set(boundaries))
+        if use_plane_fused:
+            if owner_masks:
+                exclude_mask = np.zeros(result.mask.shape, dtype=bool)
+                for om in owner_masks.values():
+                    exclude_mask |= om
+            else:
+                exclude_mask = np.asarray(result.mask, dtype=bool).copy()
+            for tmask in term_by_id.values():
+                exclude_mask |= tmask
+            if getattr(self, 'source_plane', None) is None:
+                try:
+                    self.plane = fit_tilted_plate_support_plane(
+                        self.depth_m, self.bundle.k, self.bundle.d,
+                        result.candidates, boundaries,
+                        exclude_mask=exclude_mask,
+                        owner_masks=owner_masks,
+                        terminal_masks=term_by_id,
+                        strategy=strategy,
+                    )
+                    self.plane_error = None
+                except ValueError as exc:
+                    self.plane, self.plane_error = None, str(exc)
+        else:
+            exclude_mask = np.asarray(result.mask, dtype=bool).copy()
+            for om in owner_masks.values():
+                exclude_mask |= om
+            if getattr(self, 'source_plane', None) is None:
+                try:
+                    self.plane = fit_depth_support_plane(
+                        self.depth_m, self.bundle.k, self.bundle.d,
+                        exclude_mask=exclude_mask, focus_xyxy=focus_xyxy,
+                    )
+                    self.plane_error = None
+                except ValueError as exc:
+                    self.plane, self.plane_error = None, str(exc)
+
+        offset_m = float(cfg.get_path('wire.grasp_policy.offset_mm', 14)) * 0.001
         metrics, depth_records, depth_errors = {}, {}, {}
         for candidate in result.candidates:
             cid = candidate['id']
@@ -397,12 +428,19 @@ class WireHandeyeBridge:
                 ev = candidate.get('terminal_model_evidence') or []
                 term_mask = term_by_id.get(ev[0].get('id')) if ev else None
                 try:
-                    xyz_m, z_smooth, diag = extract_wire_depth_path(
-                        path, self.depth_m, self.bundle.k, self.bundle.d,
-                        owner_mask=owner_mask, plane=self.plane,
-                        boundary_xy=boundaries[cid], offset_m=offset_m,
-                        terminal_mask=term_mask,
-                    )
+                    if use_plane_fused:
+                        xyz_m, z_smooth, diag = build_plane_fused_wire_path(
+                            path, self.depth_m, self.bundle.k, self.bundle.d,
+                            self.plane, owner_mask=owner_mask,
+                            boundary_xy=boundaries[cid], strategy=strategy,
+                        )
+                    else:
+                        xyz_m, z_smooth, diag = extract_wire_depth_path(
+                            path, self.depth_m, self.bundle.k, self.bundle.d,
+                            owner_mask=owner_mask, plane=self.plane,
+                            boundary_xy=boundaries[cid], offset_m=offset_m,
+                            terminal_mask=term_mask,
+                        )
                     metrics[cid] = {'xyz_m': xyz_m, 'plane_normal': self.plane['normal_camera']}
                     depth_records[cid] = (z_smooth, diag)
                 except ValueError as exc:
@@ -449,7 +487,10 @@ class WireHandeyeBridge:
             plan.update(
                 transformed,
                 status='base_frame_preview_ready',
-                metric_model='sdk_sw_aligned_depth_3d_centerline',
+                metric_model=(
+                    'sdk_sw_aligned_depth_plane_fused_height'
+                    if use_plane_fused else 'sdk_sw_aligned_depth_3d_centerline'
+                ),
                 center_height_over_board_m=height_over_plane_m,
                 base_z_offset_m=base_z_offset_m,
                 surface_projection_only=False,
@@ -459,7 +500,7 @@ class WireHandeyeBridge:
                 executable=False,
             )
             plan['verification_stages']['coordinate_calculation_succeeded'] = True
-            plan['coordinate_verification'] = {
+            coord_verif = {
                 'metric_mode': 'sdk_sw_aligned_depth',
                 'T_base_rgb': t_base_rgb.tolist(),
                 'K': self.bundle.k.tolist(),
@@ -469,6 +510,9 @@ class WireHandeyeBridge:
                 'depth_diagnostics': diag,
                 'T_flange_grasp': tool_transform.tolist() if tool_transform is not None else None,
             }
+            if use_plane_fused:
+                coord_verif['localization_strategy'] = 'plane_fused_height'
+            plan['coordinate_verification'] = coord_verif
 
         first_height = next(
             (p['center_height_over_board_m'] for p in result.grasp_plans if p.get('status') == 'base_frame_preview_ready'),
@@ -488,6 +532,8 @@ class WireHandeyeBridge:
             visual_readiness_by_candidate={p['candidate_id']: p['readiness_blockers'] for p in result.grasp_plans},
             interpretation='SDK软件对齐深度与局部支撑面的基座坐标预览；未检查碰撞/可达性，不能直接下发机器人',
         )
+        if use_plane_fused:
+            result.grasp_policy['depth_strategy'] = strategy
         if term_by_id:
             term_masks = []
             for tid, tmask in term_by_id.items():

@@ -74,14 +74,38 @@ def plan_candidate(candidate, boundary_xy, *, offset_mm=10, path_xyz_m=None, pla
     return plan
 
 
-def plan_candidate_v2(candidate, boundary_xy, *, path_xyz_m=None, plane_normal=None,
-                      boundary_camera_m=None, input_quantity='original_camera_centerline'):
-    """复用固定Phase1.7弧长算法，从原始交界重算，禁止消费已偏移中心。"""
+def _v2_policy_version(offset_mm):
+    offset_mm = float(offset_mm)
+    return 'wire-v2-total14mm' if abs(offset_mm - 14.0) < 1e-9 else f'wire-v2-total{offset_mm:g}mm'
+
+
+def plan_candidate_v2(candidate, boundary_xy, *, offset_mm=14, path_xyz_m=None, plane_normal=None,
+                      boundary_camera_m=None, input_quantity='original_camera_centerline',
+                      gripper_width_along_wire_mm=None, along_wire_compensation_mm=0.0):
+    """复用固定Phase1.7弧长算法，从原始交界按可配置offset_mm重算，禁止消费已偏移中心。"""
     from segmentation.phase17_geometry.policy import select_center
     from segmentation.phase17_geometry.boundary import project_boundary_to_path
-    plan = plan_candidate(candidate, boundary_xy, offset_mm=14)
-    plan.update(policy_version='wire-v2-total14mm', validity='PREVIEW_ONLY', executable=False,
+    offset_mm = float(offset_mm)
+    if not np.isfinite(offset_mm) or offset_mm <= 0:
+        raise ValueError('夹持中心后退距离必须为正数，单位mm')
+    comp_mm = float(along_wire_compensation_mm)
+    if not np.isfinite(comp_mm) or comp_mm < -10.0 or comp_mm > 10.0:
+        raise ValueError('沿线定向补偿必须在[-10, 10]mm范围内')
+    effective_offset_mm = offset_mm + comp_mm
+    if not np.isfinite(effective_offset_mm) or effective_offset_mm < 8.0 or effective_offset_mm > 50.0:
+        raise ValueError('沿线补偿后的有效后退距离必须在[8, 50]mm范围内')
+    occupancy_m = None
+    if gripper_width_along_wire_mm is not None:
+        w_mm = float(gripper_width_along_wire_mm)
+        if not np.isfinite(w_mm) or w_mm <= 0 or w_mm > 100.0:
+            raise ValueError('夹爪沿线宽度必须为(0, 100]范围内的有限正数，单位mm')
+        occupancy_m = w_mm / 1000.0
+    plan = plan_candidate(candidate, boundary_xy, offset_mm=offset_mm)
+    plan.update(policy_version=_v2_policy_version(offset_mm), validity='PREVIEW_ONLY', executable=False,
                 planning_allowed=False, rejection_reasons=['METRIC_SCALE_MISSING'])
+    if abs(comp_mm) > 1e-12:
+        plan['along_wire_compensation_mm'] = comp_mm
+        plan['effective_offset_mm'] = effective_offset_mm
     if plan['status'] != 'metric_path_required' or path_xyz_m is None:
         return plan
     if input_quantity != 'original_camera_centerline':
@@ -96,7 +120,9 @@ def plan_candidate_v2(candidate, boundary_xy, *, path_xyz_m=None, plane_normal=N
     else:
         tail,anchor=project_boundary_to_path(xyz,boundary_camera_m)
     try:
-        selected=select_center(tail,anchor_kind='original_boundary',direction='toward_insulation',scale_evidence='MODEL_DERIVED')
+        selected=select_center(tail,anchor_kind='original_boundary',direction='toward_insulation',
+                               scale_evidence='MODEL_DERIVED',offset_m=effective_offset_mm/1000.0,
+                               occupancy_along_wire_m=occupancy_m)
     except ValueError as e:
         return dict(plan,status='insufficient_wire_length',validity='REJECTED',rejection_reasons=[str(e)])
     center=np.asarray(selected['center_m']);tangent=np.asarray(selected['tangent'])
@@ -122,6 +148,17 @@ def apply_grasp_policy(result, cfg, boundaries=None, metric_paths=None):
     offset = float(cfg.get_path('wire.grasp_policy.offset_mm', 14))
     if not np.isfinite(offset) or offset <= 0:
         raise ValueError('夹持中心后退距离必须为正数，单位mm')
+    comp_mm = float(cfg.get_path('wire.grasp_policy.along_wire_compensation_mm', 0.0) or 0.0)
+    if not np.isfinite(comp_mm) or comp_mm < -10.0 or comp_mm > 10.0:
+        raise ValueError('沿线定向补偿必须在[-10, 10]mm范围内')
+    raw_width_mm = cfg.get_path('wire.grasp_policy.gripper_width_along_wire_mm', None)
+    gripper_width_mm = None if raw_width_mm is None else float(raw_width_mm)
+    if gripper_width_mm is not None and (not np.isfinite(gripper_width_mm) or gripper_width_mm <= 0 or gripper_width_mm > 100.0):
+        raise ValueError('夹爪沿线宽度必须为(0, 100]范围内的有限正数，单位mm')
+    raw_tip_mm = cfg.get_path('wire.grasp_policy.tip_below_wire_mm', None)
+    tip_below_wire_mm = None if raw_tip_mm is None else float(raw_tip_mm)
+    if tip_below_wire_mm is not None and (not np.isfinite(tip_below_wire_mm) or tip_below_wire_mm < 0 or tip_below_wire_mm > 50.0):
+        raise ValueError('线束外轮廓到夹爪尖端距离必须为[0, 50]范围内的有限非负数，单位mm')
     boundaries, metric_paths = boundaries or {}, metric_paths or {}
     unknown = set(boundaries) - {c['id'] for c in result.candidates}
     if unknown:
@@ -131,10 +168,13 @@ def apply_grasp_policy(result, cfg, boundaries=None, metric_paths=None):
     mask_review = manual_mask_review(result)
     for candidate in result.candidates:
         data = metric_paths.get(candidate['id'], {})
-        if offset == 14:
-            plan=plan_candidate_v2(candidate,boundaries.get(candidate['id']),path_xyz_m=data.get('xyz_m'),
-                plane_normal=data.get('plane_normal'),boundary_camera_m=data.get('boundary_camera_m'),
-                input_quantity=data.get('input_quantity','original_camera_centerline'))
+        if offset >= 14.0:
+            plan=plan_candidate_v2(candidate,boundaries.get(candidate['id']),offset_mm=offset,
+                path_xyz_m=data.get('xyz_m'),plane_normal=data.get('plane_normal'),
+                boundary_camera_m=data.get('boundary_camera_m'),
+                input_quantity=data.get('input_quantity','original_camera_centerline'),
+                gripper_width_along_wire_mm=gripper_width_mm,
+                along_wire_compensation_mm=comp_mm)
         else:
             plan=plan_candidate(candidate,boundaries.get(candidate['id']),offset_mm=offset,
                 path_xyz_m=data.get('xyz_m'),plane_normal=data.get('plane_normal'))
@@ -195,7 +235,7 @@ def apply_grasp_policy(result, cfg, boundaries=None, metric_paths=None):
         'boundary_confirmation': 'yolo_auto_per_snapshot' if yolo_auto_policy else 'manual_per_snapshot',
         'metric_source': 'aligned_camera_path_m',
         'robot_pose_valid': False, 'tcp_compensation_applied': False,
-        'policy_version': 'wire-v2-total14mm' if offset == 14 else 'legacy-comparison-only',
+        'policy_version': _v2_policy_version(offset) if offset >= 14.0 else 'legacy-comparison-only',
         'motion_commands_enabled': False, 'executable': False, 'phase2': 'BLOCKED',
         'local_path_validation_schema_version': 1,
         'mask_origin': result.automation.get('method', 'unspecified'),
@@ -203,6 +243,12 @@ def apply_grasp_policy(result, cfg, boundaries=None, metric_paths=None):
         'image_rgb_sha256': hashlib.sha256(np.ascontiguousarray(result.image_bgr).tobytes()).hexdigest(),
         'visual_readiness_by_candidate': {p['candidate_id']: p['readiness_blockers'] for p in plans},
     }
+    if abs(comp_mm) > 1e-12:
+        result.grasp_policy['along_wire_compensation_mm'] = comp_mm
+    if gripper_width_mm is not None:
+        result.grasp_policy['gripper_width_along_wire_mm'] = gripper_width_mm
+    if tip_below_wire_mm is not None:
+        result.grasp_policy['tip_below_wire_mm'] = tip_below_wire_mm
     from segmentation.path_validation import encode_instance_evidence
     result.grasp_policy['instance_mask_evidence'] = encode_instance_evidence(result)
     result.grasp_plans = plans

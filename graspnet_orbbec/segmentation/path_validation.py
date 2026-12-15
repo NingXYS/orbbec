@@ -149,8 +149,25 @@ def _local_segment(candidate, plan, xyz):
         tail_uv = np.vstack([uv[i]*(1-fraction)+uv[i+1]*fraction, uv[i+1:]])[keep]
     else:
         tail, tail_uv = xyz[index:], uv[index:]
+    offset_mm = float(plan.get('offset_mm', 14))
+    if not np.isfinite(offset_mm) or offset_mm <= 0:
+        raise ValueError('offset_invalid')
+    comp_mm = float(plan.get('along_wire_compensation_mm', 0.0))
+    if not np.isfinite(comp_mm) or comp_mm < -10.0 or comp_mm > 10.0:
+        raise ValueError('compensation_invalid')
+    effective_offset_mm = offset_mm + comp_mm
+    if not np.isfinite(effective_offset_mm) or effective_offset_mm < 8.0 or effective_offset_mm > 50.0:
+        raise ValueError('effective_offset_invalid')
+    if 'effective_offset_mm' in plan and not np.isclose(float(plan['effective_offset_mm']), effective_offset_mm, atol=1e-9):
+        raise ValueError('effective_offset_mismatch')
+    occ_m = (plan.get('selection_v2') or {}).get('occupancy_along_wire_m')
+    if occ_m is not None:
+        occ_m = float(occ_m)
+        if not np.isfinite(occ_m) or occ_m <= 0 or occ_m > 0.10:
+            raise ValueError('occupancy_invalid')
     selected = select_center(tail, anchor_kind='original_boundary', direction='toward_insulation',
-                             scale_evidence='MODEL_DERIVED')
+                             scale_evidence='MODEL_DERIVED', offset_m=effective_offset_mm / 1000.0,
+                             occupancy_along_wire_m=occ_m)
     if not np.allclose(selected['center_m'], plan['grasp_camera_m'], atol=1e-8):
         raise ValueError('center_mismatch')
     i, fraction = selected['segment_index'], selected['segment_fraction']
@@ -173,8 +190,14 @@ def validate_path_evidence(candidate, plan, evidence):
             reasons.append(PREFIX+'instance_mismatch')
         if candidate.get('path_ambiguous') or evidence.get('instance_ambiguity_reasons'):
             reasons.append(PREFIX+'instance_ambiguous')
-        if float(plan.get('offset_mm', 0)) != 14:
-            reasons.append(PREFIX+'offset_not_14mm')
+        offset_mm = float(plan.get('offset_mm', 0))
+        if not np.isfinite(offset_mm) or offset_mm < 14.0 or offset_mm > 50.0:
+            reasons.append(PREFIX+'offset_out_of_range')
+        comp_mm = float(plan.get('along_wire_compensation_mm', 0.0))
+        if not np.isfinite(comp_mm) or comp_mm < -10.0 or comp_mm > 10.0:
+            reasons.append(PREFIX+'compensation_out_of_range')
+        elif not (8.0 <= offset_mm + comp_mm <= 50.0):
+            reasons.append(PREFIX+'effective_offset_out_of_range')
         segment, selected, segment_xyz = _local_segment(candidate, plan, evidence['path_camera_m'])
         if not np.allclose(selected['tangent'], plan['wire_tangent_camera'], atol=1e-8):
             reasons.append(PREFIX+'metric_tangent_mismatch')
@@ -381,6 +404,13 @@ def _execution_path_review(recognition, plan):
             or not stage_boundary_ok):
         reasons.append(PREFIX+'verification_stages_incomplete')
     try:
+        p_comp = float(plan.get('along_wire_compensation_mm', 0.0))
+        g_comp = float(policy.get('along_wire_compensation_mm', 0.0))
+        if not np.isfinite(p_comp) or not np.isfinite(g_comp) or abs(p_comp - g_comp) > 1e-9:
+            reasons.append(PREFIX+'compensation_mismatch')
+    except (TypeError, ValueError):
+        reasons.append(PREFIX+'compensation_mismatch')
+    try:
         from arm.wire_geometry import grasp_transforms, pixels_on_plane, pixels_with_aligned_depth
         coordinates = plan['coordinate_verification']
         metric_mode = coordinates.get('metric_mode', 'board_plane')
@@ -393,6 +423,16 @@ def _execution_path_review(recognition, plan):
                 np.asarray(coordinates['D'], float),
                 np.asarray(coordinates['path_depth_z_m'], float),
             )
+            if coordinates.get('localization_strategy') == 'plane_fused_height':
+                plane_path = pixels_on_plane(
+                    candidate['inward_path_xy'],
+                    np.asarray(coordinates['K'], float),
+                    np.asarray(coordinates['D'], float),
+                    policy['support_plane'],
+                    float(plan['center_height_over_board_m']),
+                )
+                if not np.allclose(plane_path, expected_path, atol=1e-8):
+                    raise ValueError('plane_fused_path_mismatch')
         elif metric_mode == 'board_plane':
             expected_path = pixels_on_plane(
                 candidate['inward_path_xy'],

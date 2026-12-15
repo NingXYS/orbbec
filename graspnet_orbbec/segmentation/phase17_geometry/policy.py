@@ -27,7 +27,7 @@ def _point_at_arc(points, arc, s):
 
 
 def select_center(path_m, *, anchor_kind, direction, scale_evidence,
-                  offset_m=None, existing_offsets=0):
+                  offset_m=None, existing_offsets=0, occupancy_along_wire_m=None):
     """path[0] 必须是原始交界且朝绝缘方向；不消费历史派生抓取中心。"""
     cfg = config()['wire_policy']
     require(anchor_kind == 'original_boundary' and existing_offsets == 0,
@@ -37,6 +37,8 @@ def select_center(path_m, *, anchor_kind, direction, scale_evidence,
             'METRIC_SCALE_UNRELIABLE')
     distance = cfg['total_offset_m'] if offset_m is None else offset_m
     require(np.isfinite(distance) and distance > 0, 'INVALID_OFFSET')
+    occupancy = cfg['nominal_occupancy_along_wire_m'] if occupancy_along_wire_m is None else float(occupancy_along_wire_m)
+    require(np.isfinite(occupancy) and occupancy > 0, 'INVALID_GRIPPER_OCCUPANCY')
     points = np.asarray(path_m, float)
     require(points.ndim == 2 and points.shape[1:] == (3,) and len(points) >= 2
             and np.isfinite(points).all(), 'MISSING_METRIC_CENTERLINE')
@@ -59,8 +61,9 @@ def select_center(path_m, *, anchor_kind, direction, scale_evidence,
     return dict(center_m=center.tolist(), tangent=tangent.tolist(), offset_m=float(distance),
                 total_length_m=float(arc[-1]), boundary_m=points[0].tolist(),
                 segment_index=j-1, segment_fraction=float(fraction),
-                near_nominal_m=distance-cfg['nominal_occupancy_along_wire_m']/2,
-                far_nominal_m=distance+cfg['nominal_occupancy_along_wire_m']/2,
+                occupancy_along_wire_m=float(occupancy),
+                near_nominal_m=distance-occupancy/2,
+                far_nominal_m=distance+occupancy/2,
                 anchor_kind=anchor_kind, offsets_applied=1, scale_evidence=scale_evidence)
 
 

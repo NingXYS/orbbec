@@ -47,7 +47,26 @@ wire:
   max_mask_fraction: 0.65
   inset_px: 12
   grasp_policy:
-    offset_mm: 14
+    offset_mm: 18
+    along_wire_compensation_mm: -6.5  # 沿线定向补偿（负值朝上/端子方向，抵消当前手眼标定沿线偏下约6.5mm；重标手眼后改回0.0）
+    gripper_width_along_wire_mm: 25.0 # 当前抓取下探深度下实测夹爪中心处沿线宽度25mm（半宽12.5mm）
+    tip_below_wire_mm: 6.0            # 当前抓取下探深度下实测线束外轮廓到夹爪尖端距离6mm（135mm工具深度）
+    depth_strategy:
+      mode: plane_fused_height        # 倾斜安装台：在线银白板平面 + 线束深度融合（方案B）
+      nominal_height_mm: 27.0         # 线束相对银白板的标称法向高度（游标卡尺实测白色支架高27mm）
+      height_min_mm: 19.0             # 允许最低安全法向高度（27mm - 8mm，按尖端伸出线束外轮廓6mm算仍距板>11mm）
+      height_max_mm: 35.0             # 允许最高法向高度（27mm + 8mm，防飘高夹空）
+      wire_height_weight: 0.5         # 方案B：实测线束高度与标称高度等权融合
+      fallback_to_nominal: true       # 细线深度缺失或异常时回退标称高度27mm
+      plane_band_along_min_mm: 8.0    # 银白板定向带沿线起点（避开上白色支架）
+      plane_band_along_max_mm: 36.0   # 银白板定向带沿线终点（止步于实测42mm两支架间距内，留6mm避开下支架与下方断层）
+      plane_band_lateral_mm: 120.0    # 垂直线束向左右银白板展开的单侧宽度
+      plane_band_fallback_along_px: [20.0, 110.0]
+      plane_band_fallback_lateral_px: 240.0
+      plane_bracket_clearance_m: 0.012
+      plane_max_below_wire_m: 0.065
+      wire_height_along_min_mm: 6.0   # 线束高度采样走廊沿线起点
+      wire_height_along_max_mm: 36.0  # 线束高度采样走廊沿线终点
   auto:
     method: yolo_seg
     roi_xyxy: null
@@ -66,13 +85,13 @@ wire:
       ambiguity_margin: 0.15
     terminal_auto_boundary: true
     yolo_seg:
-      weights: /home/ning/Yolo/runs/segment/wire_terminal_v2/weights/best.pt
+      weights: /home/ning/Yolo/runs/segment/wire_terminal_v3/weights/best.pt
       imgsz: 1280
-      raw_conf: 0.40
+      raw_conf: 0.30
       raw_iou: 0.90
       wire_class_ids: [0]
       terminal_class_ids: [1]
-      wire_conf: 0.45
+      wire_conf: 0.35
       terminal_conf: 0.45
       terminal_nms_iou: 0.50
       terminal_mask_nms_iou: 0.40
