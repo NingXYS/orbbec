@@ -967,6 +967,66 @@ def update_fixture_homing_atomic(
     }
 
 
+def update_fixture_slot_fine_offset_atomic(
+    path: Path | str,
+    slot_id: str,
+    fine_offset_tool_m: Sequence[float],
+    *,
+    root: Path | str,
+    max_abs_offset_m: float = 0.005,
+    create_backup: bool = True,
+) -> Dict[str, Any]:
+    """原子更新指定工位孔位的工具系精调偏置 fine_offset_tool_m（默认单轴限幅 ±5 mm）。"""
+    target = Path(path).resolve(strict=True)
+    fine = np.asarray(fine_offset_tool_m, dtype=np.float64)
+    if fine.shape != (3,) or not np.isfinite(fine).all():
+        raise ValueError('fine_offset_tool_m 必须是有限三维米制向量 [dx, dy, dz]')
+    limit_m = float(max_abs_offset_m)
+    if not math.isfinite(limit_m) or limit_m <= 0.0 or limit_m > 0.020:
+        raise ValueError('max_abs_offset_m 必须在 (0, 20] mm 范围内')
+    if np.any(np.abs(fine) > limit_m + 1e-12):
+        raise ValueError(
+            f'工具系精调偏置单轴须在 ±{limit_m * 1000.0:.1f} mm 安全范围内，'
+            f'当前输入为 {[round(float(v * 1000.0), 3) for v in fine]} mm'
+        )
+
+    original_bytes = target.read_bytes()
+    loaded = load_assembly_fixture(target, root=root, require_converged=False)
+    if slot_id not in loaded['slots']:
+        raise KeyError(f"工位 {loaded['fixture_id']} 不存在孔位 {slot_id!r}")
+
+    updated = copy.deepcopy(loaded['data'])
+    updated['slots'][slot_id]['fine_offset_tool_m'] = [round(float(v), 6) for v in fine]
+
+    with tempfile.NamedTemporaryFile(
+        mode='w', encoding='utf-8', dir=target.parent, suffix='.json', delete=False
+    ) as tmp:
+        pending = Path(tmp.name)
+        json.dump(updated, tmp, ensure_ascii=False, indent=2)
+        tmp.write('\n')
+    try:
+        load_assembly_fixture(pending, root=root, require_converged=False)
+        if target.read_bytes() != original_bytes:
+            raise ValueError('更新期间工位配置文件被外部修改，拒绝覆盖')
+        backup_path: Optional[Path] = None
+        if create_backup:
+            stamp = datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d_%H%M%S_%f')
+            backup_path = target.with_name(f'{target.stem}_backup_{stamp}.json')
+            with backup_path.open('xb') as bak:
+                bak.write(original_bytes)
+        os.replace(pending, target)
+    finally:
+        pending.unlink(missing_ok=True)
+    return {
+        'target': str(target),
+        'backup': str(backup_path) if backup_path is not None else None,
+        'fixture_id': loaded['fixture_id'],
+        'slot_id': slot_id,
+        'fine_offset_tool_m': updated['slots'][slot_id]['fine_offset_tool_m'],
+        'fine_offset_mm': [round(float(v * 1000.0), 3) for v in updated['slots'][slot_id]['fine_offset_tool_m']],
+    }
+
+
 __all__ = [
     'AXIS_TO_INDEX',
     'DEFAULT_CONVERGED_MAX_PX',
@@ -986,6 +1046,7 @@ __all__ = [
     'load_fixture_slot_stage',
     'tool_axis_rotation_matrix',
     'update_fixture_homing_atomic',
+    'update_fixture_slot_fine_offset_atomic',
     'validate_anchor_ik_solution',
     'validate_latest_homing',
     'validate_tool_axis_approach',

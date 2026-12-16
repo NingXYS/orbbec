@@ -124,13 +124,40 @@
               <div class="kv-line"><span class="k">台面偏置</span><span class="v" id="fx-shift">—</span></div>
               <div class="kv-line"><span class="k">插装/退刀</span><span class="v" id="fx-insertion">—</span></div>
               <div class="kv-line"><span class="k">孔位 TCP</span><span class="v" id="fx-slot-tcp">—</span></div>
+              <div class="kv-line"><span class="k">工具微调</span><span class="v" id="fx-fine-offset">—</span></div>
+            </div>
+            <div class="fine-offset-box" id="fixture-fine-offset-box">
+              <div class="fine-offset-head">
+                <span>link6 工具系精调（mm，单轴 ±5.0）</span>
+              </div>
+              <div class="fine-offset-inputs">
+                <label class="fine-offset-field">
+                  <span>X</span>
+                  <input type="number" class="ctrl-num" id="fx-fine-dx" step="0.1" min="-5" max="5" value="0.0" />
+                </label>
+                <label class="fine-offset-field">
+                  <span>Y</span>
+                  <input type="number" class="ctrl-num" id="fx-fine-dy" step="0.1" min="-5" max="5" value="0.0" />
+                </label>
+                <label class="fine-offset-field">
+                  <span>Z</span>
+                  <input type="number" class="ctrl-num" id="fx-fine-dz" step="0.1" min="-5" max="5" value="0.0" />
+                </label>
+              </div>
+              <div class="btn-row">
+                <button type="button" class="btn btn-sm" id="btn-save-fixture-offset" disabled>保存微调</button>
+                <button type="button" class="btn btn-sm" id="btn-reset-fixture-offset" disabled>微调归零</button>
+              </div>
             </div>
             <div class="guide-note">
-              移台后点击【一键重定位台面】，眼在手相机将自动迭代归零 ChArUco 标定片并无手眼误差更新全部孔位；未收敛绝不覆盖旧配置。
+              移台后点击【一键重定位台面】自动更新全部孔位；如需重录当前孔位，请拖动到位并停稳后点下方【物理拖动更新当前孔位】（如仅有 0.5–1mm 残差可直接用上方 link6 精调）。
             </div>
             <div class="btn-row">
               <button type="button" class="btn btn-sm" id="btn-home-fixture-plan" disabled>仅规划归零</button>
               <button type="button" class="btn btn-primary btn-sm" id="btn-home-fixture-exec" disabled>一键重定位台面</button>
+            </div>
+            <div class="btn-row" style="margin-top:6px;">
+              <button type="button" class="btn btn-sm" id="btn-teach-fixture-slot" style="width:100%;" disabled>物理拖动更新当前孔位</button>
             </div>
           </div>
         </section>
@@ -150,8 +177,11 @@
               <div class="kv-line"><span class="k">TCP XYZ</span><span class="v" id="ap-tcp">—</span></div>
               <div class="kv-line"><span class="k">末段接近</span><span class="v" id="ap-approach">—</span></div>
             </div>
+            <div class="alert warn hidden" id="warn-fixed-target-inactive" style="margin-bottom:6px;">
+              <strong>当前未生效：</strong>下方「装配来源」现为<strong>视觉归零工位</strong>，记录固定装配终点不会影响当前运行！若要更新工位孔位，请使用上方【物理拖动更新当前孔位】或【link6 工具系精调】。
+            </div>
             <div class="guide-note">
-              提醒：拖动至最终装配点（非提前30mm入口），记录前务必停稳，记录成功后退出示教并重新只规划验收。
+              提醒：仅在「装配来源」切换为【固定装配终点】时生效。拖动至最终装配点（非提前30mm入口），记录前务必停稳，记录成功后退出示教并重新只规划验收。
             </div>
             <div class="btn-row">
               <button type="button" class="btn btn-sm" id="btn-record-assembly">物理拖动后记录装配终点</button>

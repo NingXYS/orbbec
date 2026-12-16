@@ -15,7 +15,9 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
 import json
+import math
 from pathlib import Path
+import re
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from starlette.applications import Starlette
@@ -41,6 +43,8 @@ from web_ui.vision_io import (
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+MAX_UI_FINE_OFFSET_MM = 5.0
+_SLOT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 def _error_json(
@@ -212,6 +216,183 @@ def create_app(
 
     async def api_list_fixtures(_request: Request) -> JSONResponse:
         return JSONResponse({"items": vision.list_assembly_fixtures()})
+
+    async def api_update_fixture_slot_fine_offset(request: Request) -> JSONResponse:
+        fixture_id = str(request.path_params.get("fixture_id") or "").strip()
+        slot_id = str(request.path_params.get("slot_id") or "").strip()
+        if not slot_id or not _SLOT_ID_RE.match(slot_id) or slot_id in (".", ".."):
+            return _error_json(f"无效孔位名称: {slot_id!r}", status_code=400, blockers=["assembly_slot_invalid"])
+
+        if proc_mgr.get_task_state().get("status") == "running":
+            return _error_json(
+                "当前存在运行中的任务，请等待任务结束后再保存工具系微调偏置",
+                status_code=409,
+                blockers=["task_busy"],
+            )
+
+        try:
+            body = await _read_json_body(request)
+        except ValueError as exc:
+            return _error_json(str(exc), status_code=400)
+
+        raw_vec = body.get("fine_offset_mm")
+        if raw_vec is not None:
+            if not isinstance(raw_vec, list) or len(raw_vec) != 3:
+                return _error_json("fine_offset_mm 必须为长度 3 的数组 [dx, dy, dz]", status_code=400)
+            vals_raw = raw_vec
+        else:
+            vals_raw = [body.get("dx_mm", 0.0), body.get("dy_mm", 0.0), body.get("dz_mm", 0.0)]
+
+        try:
+            vals_mm = [float(v) for v in vals_raw]
+        except (TypeError, ValueError):
+            return _error_json("工具系微调偏置必须为有效数值（mm）", status_code=400)
+        if not all(math.isfinite(v) for v in vals_mm):
+            return _error_json("工具系微调偏置必须为有限数值（mm）", status_code=400)
+        if any(abs(v) > MAX_UI_FINE_OFFSET_MM + 1e-9 for v in vals_mm):
+            return _error_json(
+                f"工具系精调偏置单轴必须在 [-{MAX_UI_FINE_OFFSET_MM:g}, +{MAX_UI_FINE_OFFSET_MM:g}] mm 安全范围内",
+                status_code=400,
+                blockers=["fine_offset_out_of_range"],
+            )
+
+        try:
+            fixture_path = vision.resolve_fixture_path(fixture_id)
+        except PathValidationError as exc:
+            return _error_json(str(exc), status_code=400, blockers=["assembly_fixture_invalid"])
+        except FileNotFoundError as exc:
+            return _error_json(str(exc), status_code=404, blockers=["assembly_fixture_missing"])
+
+        try:
+            from arm.assembly_fixture import update_fixture_slot_fine_offset_atomic
+
+            result = update_fixture_slot_fine_offset_atomic(
+                fixture_path,
+                slot_id,
+                [v * 0.001 for v in vals_mm],
+                root=root,
+                max_abs_offset_m=MAX_UI_FINE_OFFSET_MM * 0.001,
+                create_backup=True,
+            )
+        except KeyError as exc:
+            return _error_json(str(exc), status_code=404, blockers=["assembly_slot_missing"])
+        except ValueError as exc:
+            return _error_json(str(exc), status_code=400, blockers=["assembly_fixture_invalid"])
+        except Exception as exc:
+            return _error_json(f"保存工具系精调偏置失败: {exc}", status_code=500)
+
+        proc_mgr.bus.publish("artifacts", {"poses_changed": True})
+        return JSONResponse(
+            {
+                "ok": True,
+                "fixture_id": result["fixture_id"],
+                "slot_id": result["slot_id"],
+                "fine_offset_mm": result["fine_offset_mm"],
+                "fine_offset_tool_m": result["fine_offset_tool_m"],
+                "backup": result["backup"],
+                "poses": vision.get_poses_summary(),
+            }
+        )
+
+    async def api_task_teach_fixture_slot(request: Request) -> JSONResponse:
+        try:
+            body = await _read_json_body(request)
+        except ValueError as exc:
+            return _error_json(str(exc), status_code=400)
+
+        fixture_id = str(body.get("fixture_id") or "fixture_left").strip()
+        slot_id = str(body.get("slot_id") or "row0_col0").strip()
+        if not slot_id or not _SLOT_ID_RE.match(slot_id) or slot_id in (".", ".."):
+            return _error_json(f"无效孔位名称: {slot_id!r}", status_code=400, blockers=["assembly_slot_invalid"])
+
+        try:
+            fixture_path = vision.resolve_fixture_path(fixture_id)
+        except PathValidationError as exc:
+            return _error_json(str(exc), status_code=400, blockers=["assembly_fixture_invalid"])
+        except FileNotFoundError as exc:
+            return _error_json(str(exc), status_code=404, blockers=["assembly_fixture_missing"])
+
+        try:
+            from arm.assembly_fixture import load_assembly_fixture
+
+            loaded = load_assembly_fixture(fixture_path, root=root, require_converged=False)
+        except Exception as exc:
+            return _error_json(f"工位配置校验失败: {exc}", status_code=400, blockers=["assembly_fixture_invalid"])
+
+        converged = loaded["latest_homing"].get("status") == "converged"
+        raw_from_latest = body.get("from_latest_homing")
+        from_latest_homing = converged if raw_from_latest is None else bool(raw_from_latest)
+        if from_latest_homing and not converged:
+            return _error_json(
+                f"工位 {loaded['fixture_id']} 尚未完成视觉归零收敛，无法基于最新归零位更新孔位；请先执行【一键重定位台面】",
+                status_code=400,
+                blockers=["assembly_fixture_not_homed"],
+            )
+
+        script = root / "scripts" / "teach_assembly_fixture.sh"
+        if not script.is_file():
+            return _error_json(f"缺少脚本 {script.name}", status_code=500)
+
+        fixture_rel = str(fixture_path.relative_to(root))
+        cmd = [
+            "bash",
+            str(script),
+            "--mode",
+            "slot",
+            "--fixture-id",
+            loaded["fixture_id"],
+            "--fixture",
+            fixture_rel,
+            "--slot",
+            slot_id,
+            "--binding",
+            DEFAULT_BINDING_REL,
+            "--tool",
+            DEFAULT_TOOL_REL,
+            "--fine-offset-mm",
+            "0",
+            "0",
+            "0",
+        ]
+        if from_latest_homing:
+            cmd.append("--from-latest-homing")
+
+        existing_slot = loaded["slots"].get(slot_id)
+        if existing_slot and isinstance(existing_slot.get("insertion"), dict):
+            ins = existing_slot["insertion"]
+            cmd.extend(
+                [
+                    "--approach-distance-mm",
+                    f"{float(ins['approach_distance_m']) * 1000.0:.3f}",
+                    "--max-speed-mm-s",
+                    f"{float(ins['max_speed_m_s']) * 1000.0:.3f}",
+                    "--pre-rotation-deg",
+                    f"{float(ins['pre_rotation_deg']):.3f}",
+                    "--rotation-pivot",
+                    str(ins["rotation_pivot"]),
+                    "--retract-distance-mm",
+                    f"{float(ins['retract_distance_m']) * 1000.0:.3f}",
+                    "--retract-speed-mm-s",
+                    f"{float(ins['retract_speed_m_s']) * 1000.0:.3f}",
+                ]
+            )
+
+        try:
+            task = proc_mgr.start_task(
+                kind="teach_fixture_slot",
+                label=f"拖动示教更新工装孔位 [{loaded['fixture_id']}:{slot_id}]（被动双采样 CAN）",
+                cmd=cmd,
+                active_stages=[],
+                params={
+                    "fixture_id": loaded["fixture_id"],
+                    "slot_id": slot_id,
+                    "from_latest_homing": from_latest_homing,
+                },
+                poses_changed_on_success=True,
+            )
+        except TaskBusyError as exc:
+            return _error_json(str(exc), status_code=409)
+        return JSONResponse({"ok": True, "task": task}, status_code=202)
 
     async def api_task_home_fixture(request: Request) -> JSONResponse:
         try:
@@ -1050,6 +1231,11 @@ def create_app(
         Route("/api/status", api_status, methods=["GET"]),
         Route("/api/poses", api_poses, methods=["GET"]),
         Route("/api/fixtures", api_list_fixtures, methods=["GET"]),
+        Route(
+            "/api/fixtures/{fixture_id:str}/slots/{slot_id:str}/fine-offset",
+            api_update_fixture_slot_fine_offset,
+            methods=["POST"],
+        ),
         Route("/api/events", api_events, methods=["GET"]),
         Route("/api/driver/start", api_driver_start, methods=["POST"]),
         Route("/api/driver/stop", api_driver_stop, methods=["POST"]),
@@ -1088,6 +1274,7 @@ def create_app(
         Route("/api/tasks/record-assembly-target", api_task_record_assembly_target, methods=["POST"]),
         Route("/api/tasks/move-to-start", api_task_move_to_start, methods=["POST"]),
         Route("/api/tasks/home-fixture", api_task_home_fixture, methods=["POST"]),
+        Route("/api/tasks/teach-fixture-slot", api_task_teach_fixture_slot, methods=["POST"]),
         Route("/api/tasks/moveit-grasp", api_task_moveit_grasp, methods=["POST"]),
         Route("/api/tasks/auto-grasp", api_task_auto_grasp, methods=["POST"]),
         Route("/api/logs/clear", api_logs_clear, methods=["POST"]),

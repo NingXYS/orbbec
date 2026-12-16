@@ -351,6 +351,13 @@ function renderFixtureCard() {
   const badge = $('badge-fixture-homing');
   const btnPlan = $('btn-home-fixture-plan');
   const btnExec = $('btn-home-fixture-exec');
+  const btnTeachSlot = $('btn-teach-fixture-slot');
+  const btnSaveOff = $('btn-save-fixture-offset');
+  const btnResetOff = $('btn-reset-fixture-offset');
+  const inDx = $('fx-fine-dx');
+  const inDy = $('fx-fine-dy');
+  const inDz = $('fx-fine-dz');
+  const fineLabel = $('fx-fine-offset');
   if (!selFx || !selSlot || !badge) return;
 
   const taskRunning = Boolean(state.status?.task?.running);
@@ -378,8 +385,15 @@ function renderFixtureCard() {
     $('fx-shift').textContent = '—';
     $('fx-insertion').textContent = '—';
     $('fx-slot-tcp').textContent = '—';
+    if (fineLabel) fineLabel.textContent = '—';
     if (btnPlan) btnPlan.disabled = true;
     if (btnExec) btnExec.disabled = true;
+    if (btnTeachSlot) btnTeachSlot.disabled = true;
+    if (btnSaveOff) btnSaveOff.disabled = true;
+    if (btnResetOff) btnResetOff.disabled = true;
+    if (inDx) inDx.disabled = true;
+    if (inDy) inDy.disabled = true;
+    if (inDz) inDz.disabled = true;
     return;
   }
 
@@ -453,13 +467,44 @@ function renderFixtureCard() {
     const rSign = ins.retract_direction < 0 ? '-' : '+';
     $('fx-insertion').textContent = `${ins.approach_frame} ${aSign}${String(ins.approach_axis || 'y').toUpperCase()} ${fmtNum((ins.approach_distance_m || 0) * 1000, 0)}mm / ${rSign}${String(ins.retract_axis || 'z').toUpperCase()} ${fmtNum((ins.retract_distance_m || 0) * 1000, 0)}mm`;
     $('fx-slot-tcp').textContent = slot.tcp_xyz_mm ? fmtVec3(slot.tcp_xyz_mm, 1, ' mm') : '归零后计算';
+    const fineMm = Array.isArray(slot.fine_offset_tool_m) && slot.fine_offset_tool_m.length === 3
+      ? slot.fine_offset_tool_m.map((v) => Number(v || 0) * 1000)
+      : [0, 0, 0];
+    if (fineLabel) {
+      fineLabel.textContent = `[${fineMm.map((v) => v.toFixed(1)).join(', ')}] mm (link6)`;
+    }
+    const sig = `${fx.fixture_id}:${slot.slot_id}:${fineMm.map((v) => v.toFixed(3)).join(',')}`;
+    const box = $('fixture-fine-offset-box');
+    const activeEl = document.activeElement;
+    const editingFine = activeEl === inDx || activeEl === inDy || activeEl === inDz;
+    if (box && box.dataset.sig !== sig && !editingFine) {
+      if (inDx) inDx.value = fineMm[0].toFixed(1);
+      if (inDy) inDy.value = fineMm[1].toFixed(1);
+      if (inDz) inDz.value = fineMm[2].toFixed(1);
+      box.dataset.sig = sig;
+    }
   } else if (fx.valid) {
     $('fx-insertion').textContent = '未示教孔位';
     $('fx-slot-tcp').textContent = '—';
+    if (fineLabel) fineLabel.textContent = '—';
   }
 
   const fxValid = Boolean(fx && fx.valid);
+  const hasSlot = Boolean(fxValid && slot && slot.slot_id);
   if (btnPlan) btnPlan.disabled = !fxValid || taskRunning;
+  if (btnTeachSlot) {
+    btnTeachSlot.disabled = !fxValid || taskRunning;
+    const targetSlot = slot?.slot_id || 'row0_col0';
+    btnTeachSlot.textContent = `物理拖动更新当前孔位 (${targetSlot})`;
+    btnTeachSlot.title = lh.converged
+      ? `基于最新归零位被动双采样更新 ${fx.fixture_id}:${targetSlot}（同时重置工具系微调为 0）`
+      : `基于基准拍照位被动双采样更新 ${fx.fixture_id}:${targetSlot}`;
+  }
+  if (btnSaveOff) btnSaveOff.disabled = !hasSlot || taskRunning;
+  if (btnResetOff) btnResetOff.disabled = !hasSlot || taskRunning;
+  if (inDx) inDx.disabled = !hasSlot || taskRunning;
+  if (inDy) inDy.disabled = !hasSlot || taskRunning;
+  if (inDz) inDz.disabled = !hasSlot || taskRunning;
   if (btnExec) {
     btnExec.disabled = !fxValid || taskRunning || !online || inTeach || !enabled;
     if (!fxValid) {
@@ -707,6 +752,11 @@ function renderWorkflowWarningsAndGates() {
   const warnFxUnhomed = $('warn-fixture-unhomed');
   if (warnFxUnhomed) {
     warnFxUnhomed.classList.toggle('hidden', !(isFixtureMode && !fixtureReady));
+  }
+
+  const warnFixedInactive = $('warn-fixed-target-inactive');
+  if (warnFixedInactive) {
+    warnFixedInactive.classList.toggle('hidden', !isFixtureMode);
   }
 
   // 安全警告联动
@@ -2048,9 +2098,86 @@ function bindUIEvents() {
   $('btn-exec-start').addEventListener('click', openConfirmMoveToStartModal);
 
   $('btn-record-assembly').addEventListener('click', async () => {
+    if (state.switches.use_assembly && state.assemblyMode === 'fixture') {
+      const ok = window.confirm(
+        '注意：当前「装配来源」设置为【视觉归零工位】，记录【固定装配终点】不会更新当前运行的工位孔位！\n\n' +
+        '• 如要更新视觉归零工位孔位，请点取消并点击上方【物理拖动更新当前孔位】。\n' +
+        '• 如确实要记录独立的固定装配终点（稍后手动切换装配来源），请点确定继续。'
+      );
+      if (!ok) return;
+    }
     try {
       await apiPost('/api/tasks/record-assembly-target', {});
       showToast('开始被动双采样记录固定装配终点（约 6 秒，请保持机械臂静止）', 'info');
+    } catch (err) {
+      showToast(err.message, 'err');
+    }
+  });
+
+  async function saveFixtureFineOffset(dx, dy, dz) {
+    const fx = getSelectedFixture();
+    const slot = getSelectedFixtureSlot();
+    if (!fx || !slot) return;
+    if (![dx, dy, dz].every((v) => Number.isFinite(v))) {
+      showToast('请输入有效的工具系微调数值（mm）', 'err');
+      return;
+    }
+    if ([dx, dy, dz].some((v) => Math.abs(v) > 5.0 + 1e-9)) {
+      showToast('工具系微调单轴必须在 [-5.0, +5.0] mm 安全范围内', 'err');
+      return;
+    }
+    try {
+      const resp = await apiPost(
+        `/api/fixtures/${encodeURIComponent(fx.fixture_id)}/slots/${encodeURIComponent(slot.slot_id)}/fine-offset`,
+        { fine_offset_mm: [dx, dy, dz] }
+      );
+      if (resp?.poses) {
+        state.poses = resp.poses;
+      }
+      const box = $('fixture-fine-offset-box');
+      if (box) box.dataset.sig = '';
+      renderPoses();
+      showToast(
+        `已保存 ${fx.fixture_id}:${slot.slot_id} link6 精调 [${dx.toFixed(1)}, ${dy.toFixed(1)}, ${dz.toFixed(1)}] mm（下次规划/执行生效）`,
+        'ok',
+        4500
+      );
+    } catch (err) {
+      showToast(err.message, 'err');
+    }
+  }
+
+  $('btn-save-fixture-offset')?.addEventListener('click', async () => {
+    const dx = parseFloat($('fx-fine-dx')?.value ?? '0');
+    const dy = parseFloat($('fx-fine-dy')?.value ?? '0');
+    const dz = parseFloat($('fx-fine-dz')?.value ?? '0');
+    await saveFixtureFineOffset(dx, dy, dz);
+  });
+
+  $('btn-reset-fixture-offset')?.addEventListener('click', async () => {
+    await saveFixtureFineOffset(0.0, 0.0, 0.0);
+  });
+
+  $('btn-teach-fixture-slot')?.addEventListener('click', async () => {
+    const fx = getSelectedFixture();
+    if (!fx) return;
+    const slot = getSelectedFixtureSlot();
+    const slotId = slot?.slot_id || 'row0_col0';
+    const converged = Boolean(fx.latest_homing?.converged);
+    const ok = window.confirm(
+      `确认用当前机械臂位姿更新工位孔位 [${fx.fixture_id}:${slotId}]？\n\n` +
+      `• 参考基准：${converged ? '最新已收敛归零拍照位（推荐，保存后立即对齐当前台面）' : '初始建档拍照位'}\n` +
+      '• 过程为被动双采样 CAN（约 6 秒，绝不发送运动指令），请确保已拖动到位并完全停稳。\n' +
+      '• 更新后工具系精调偏置将自动归零，并备份旧配置。'
+    );
+    if (!ok) return;
+    try {
+      await apiPost('/api/tasks/teach-fixture-slot', {
+        fixture_id: fx.fixture_id,
+        slot_id: slotId,
+        from_latest_homing: converged,
+      });
+      showToast(`开始被动双采样更新工位孔位 [${fx.fixture_id}:${slotId}]（约 6 秒，请保持静止）`, 'info', 5000);
     } catch (err) {
       showToast(err.message, 'err');
     }

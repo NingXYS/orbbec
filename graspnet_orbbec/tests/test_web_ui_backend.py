@@ -840,7 +840,12 @@ def test_web_ui_fixtures_api_homing_and_grasp_wiring(tmp_path: Path, monkeypatch
         json.dumps(_fixture_doc("fixture_left", 0, False), indent=2), encoding="utf-8"
     )
 
-    for script_name in ("home_assembly_fixture.sh", "run_moveit_wire_grasp.sh", "run_auto_wire_grasp.sh"):
+    for script_name in (
+        "home_assembly_fixture.sh",
+        "teach_assembly_fixture.sh",
+        "run_moveit_wire_grasp.sh",
+        "run_auto_wire_grasp.sh",
+    ):
         (fake_root / "scripts" / script_name).write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
 
     # 拷贝一个含 ready 候选的真实识别目录
@@ -977,4 +982,53 @@ def test_web_ui_fixtures_api_homing_and_grasp_wiring(tmp_path: Path, monkeypatch
         assert "--assembly-fixture" in cmd_auto and "configs/assembly_fixtures/fixture_left.json" in cmd_auto
         assert "--slot" in cmd_auto and "row0_col0" in cmd_auto
         assert "--assembly-target" not in cmd_auto
+
+        # 4) POST /api/fixtures/{id}/slots/{slot}/fine-offset 安全限幅与原子更新
+        r_bad_range = client.post(
+            "/api/fixtures/fixture_left/slots/row0_col0/fine-offset",
+            json={"fine_offset_mm": [6.0, 0.0, 0.0]},
+        )
+        assert r_bad_range.status_code == 400
+        assert "fine_offset_out_of_range" in r_bad_range.json()["blockers"]
+
+        r_missing_slot = client.post(
+            "/api/fixtures/fixture_left/slots/no_such_slot/fine-offset",
+            json={"fine_offset_mm": [-1.0, 0.0, 0.0]},
+        )
+        assert r_missing_slot.status_code == 404
+
+        r_fine_ok = client.post(
+            "/api/fixtures/fixture_left/slots/row0_col0/fine-offset",
+            json={"fine_offset_mm": [-1.0, 0.5, -0.2]},
+        )
+        assert r_fine_ok.status_code == 200
+        fine_body = r_fine_ok.json()
+        assert fine_body["ok"] is True
+        assert fine_body["fine_offset_mm"] == [-1.0, 0.5, -0.2]
+        assert fine_body["backup"] is not None
+        fx_after = next(f for f in fine_body["poses"]["assembly_fixtures"] if f["fixture_id"] == "fixture_left")
+        assert fx_after["slots"][0]["fine_offset_tool_m"] == [-0.001, 0.0005, -0.0002]
+        assert fx_after["slots"][0]["tcp_xyz_mm"] == [-1.0, 0.5, 134.8]
+
+        # 5) POST /api/tasks/teach-fixture-slot 参数校验与命令拼装
+        r_teach_unhomed = client.post(
+            "/api/tasks/teach-fixture-slot",
+            json={"fixture_id": "fixture_center", "slot_id": "row0_col0", "from_latest_homing": True},
+        )
+        assert r_teach_unhomed.status_code == 400
+        assert "assembly_fixture_not_homed" in r_teach_unhomed.json()["blockers"]
+
+        r_teach_ok = client.post(
+            "/api/tasks/teach-fixture-slot",
+            json={"fixture_id": "fixture_left", "slot_id": "row0_col0"},
+        )
+        assert r_teach_ok.status_code == 202
+        call_teach = captured_calls[-1]
+        assert call_teach["kind"] == "teach_fixture_slot"
+        assert call_teach["poses_changed_on_success"] is True
+        assert any(str(c).endswith("teach_assembly_fixture.sh") for c in call_teach["cmd"])
+        assert "--mode" in call_teach["cmd"] and "slot" in call_teach["cmd"]
+        assert "--from-latest-homing" in call_teach["cmd"]
+        assert "--slot" in call_teach["cmd"] and "row0_col0" in call_teach["cmd"]
+        assert "--fine-offset-mm" in call_teach["cmd"]
 

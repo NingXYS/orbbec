@@ -723,6 +723,50 @@ select.ctrl-select {
   max-width: 240px;
 }
 
+.fine-offset-box {
+  margin: 8px 0 6px;
+  padding: 7px 8px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border-subtle, var(--border-strong));
+  border-radius: var(--radius-sm);
+}
+
+.fine-offset-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-bottom: 5px;
+}
+
+.fine-offset-inputs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.fine-offset-field {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+input.ctrl-num {
+  width: 100%;
+  min-width: 0;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 3px 5px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
 .view-tabs {
   display: inline-flex;
   background: var(--bg-input);

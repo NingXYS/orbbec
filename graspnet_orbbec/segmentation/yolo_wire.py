@@ -445,9 +445,6 @@ def trace_wire_from_terminal(
         if np.any(ex_roi):
             forbid |= cv2.dilate(ex_roi.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
 
-    bg_vals = bh[~forbid]
-    bg_p90 = float(np.percentile(bg_vals, 90)) if bg_vals.size else 0.0
-
     rh, rw = gray.shape
     end_probes = []
     for label, end_pt, dvec in (("neg", end_neg, -axis), ("pos", end_pos, axis)):
@@ -509,12 +506,26 @@ def trace_wire_from_terminal(
     win_end_local = win["end_local"]
     win_dir = win["dir"]
 
-    thresh = max(min_blackhat * 0.75, bg_p90 + 0.35 * (win["probe_mean"] - bg_p90))
-    cand = (bh >= thresh) & (~forbid)
-
     yy, xx = np.ogrid[:rh, :rw]
-    dist2_from_end = (xx - win_end_local[0]) ** 2 + (yy - win_end_local[1]) ** 2
-    cand &= dist2_from_end <= float(trace_radius_px) ** 2
+    dx = xx - win_end_local[0]
+    dy = yy - win_end_local[1]
+    dist2_from_end = dx ** 2 + dy ** 2
+
+    # 局部背景基线：仅取线束出口两侧紧邻的条带（避开线身本体与远处的型材黑缝/背板孔/夹爪）
+    perp = np.array([-win_dir[1], win_dir[0]], dtype=float)
+    along = dx * win_dir[0] + dy * win_dir[1]
+    lat = np.abs(dx * perp[0] + dy * perp[1])
+    flank_max_along = min(float(trace_radius_px), 120.0)
+    flank_mask = (along >= 6.0) & (along <= flank_max_along) & (lat >= 12.0) & (lat <= 32.0) & (~forbid)
+    if int(flank_mask.sum()) >= 30:
+        bg_baseline = float(np.percentile(bh[flank_mask], 75))
+    else:
+        bg_vals = bh[~forbid]
+        bg_baseline = float(np.percentile(bg_vals, 50)) if bg_vals.size else 0.0
+
+    signal_ref = min(float(win["probe_mean"]), float(win["probe_p25"]))
+    thresh = max(min_blackhat * 0.75, bg_baseline + 0.35 * max(0.0, signal_ref - bg_baseline))
+    cand = (bh >= thresh) & (~forbid) & (dist2_from_end <= float(trace_radius_px) ** 2)
 
     seed_center = win_end_local + win_dir * 8.0
     seed_zone = cand & (((xx - seed_center[0]) ** 2 + (yy - seed_center[1]) ** 2) <= float(seed_radius_px) ** 2)

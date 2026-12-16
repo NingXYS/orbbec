@@ -744,3 +744,31 @@ def test_yolo_daemon_code_fingerprint_and_stale_guard(tmp_path, monkeypatch):
         assert "shutdown" in cmds
     finally:
         server.cleanup()
+
+
+def test_stage2_local_flank_background_survives_heavy_outer_dark_clutter():
+    """大 ROI 内存在大面积型材黑缝/暗孔（拉高全图 bg_p90）时，Stage 2 仍应沿线两侧局部背景救回线身。"""
+    h, w = 520, 520
+    img = np.full((h, w, 3), 215, np.uint8)
+    # 模拟上方深黑铝型材缝、下方黑色背景和周边暗孔，把全局 ROI 的 blackhat p90 拉到 >110
+    img[0:115, :] = 25
+    img[430:520, :] = 25
+    for cx in range(40, 480, 45):
+        cv2.circle(img, (cx, 175), 8, (20, 20, 20), -1)
+        cv2.circle(img, (cx, 355), 8, (20, 20, 20), -1)
+    # 端子位于中间偏上 (x=252..268, y=155..215)，线身从端子底端沿 +y 垂直向下延伸
+    # 前 40px 模拟白色上支架出口（对比度略弱，灰度 ~105），其后模拟银白板上方深色线身（灰度 ~45）
+    cv2.line(img, (260, 215), (260, 258), (105, 105, 105), 6)
+    cv2.line(img, (260, 258), (260, 420), (45, 45, 45), 6)
+
+    t1 = np.zeros((h, w), bool)
+    t1[155:215, 252:268] = True
+
+    rec = AutomaticWireRecognizer(_stage2_cfg())
+    rec.yolo_seg_model = _FakeYoloModel([[252, 155, 268, 215]], [0.89], [1], np.stack([t1]))
+    res = rec.recognize(img)
+    rep = res.automation["stage1_terminal_report"]
+    assert rep["counts"]["stage2_matched"] == 1
+    assert rep["terminals"][0]["status"] == "stage2_matched"
+    assert len(res.instances) == 1
+    assert rep["terminals"][0]["inward_length_px"] >= 150.0
