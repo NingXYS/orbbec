@@ -197,3 +197,80 @@ def test_verify_snapshot_rejects_fast_window_motion_and_falls_back(tmp_path, mon
     monkeypatch.setenv("ORBBEC_CAMERA_DAEMON_SOCK", str(tmp_path / "missing_cam.sock"))
     monkeypatch.setenv("ORBBEC_CAN_DAEMON_SOCK", str(tmp_path / "missing_can.sock"))
     assert single.daemons_ready_for_bundle(bundle) is False
+
+
+def test_gemini305_exposure_control_apply_and_restore(monkeypatch):
+    from arm import gemini305_capture as g
+
+    monkeypatch.delenv("ORBBEC_G305_AE_REFERENCE", raising=False)
+    monkeypatch.delenv("ORBBEC_G305_IR_BRIGHTNESS", raising=False)
+    monkeypatch.delenv("ORBBEC_G305_COLOR_BLC", raising=False)
+
+    assert g.resolve_exposure_settings() == {
+        "ae_reference": 0,
+        "ir_brightness": 50,
+        "color_blc": None,
+    }
+
+    monkeypatch.setenv("ORBBEC_G305_IR_BRIGHTNESS", "45")
+    monkeypatch.setenv("ORBBEC_G305_COLOR_BLC", "2")
+    assert g.resolve_exposure_settings() == {
+        "ae_reference": 0,
+        "ir_brightness": 45,
+        "color_blc": 2,
+    }
+
+    class _FakeProp:
+        OB_PROP_COLOR_AUTO_EXPOSURE_BOOL = "c_ae"
+        OB_PROP_DEPTH_AUTO_EXPOSURE_BOOL = "d_ae"
+        OB_PROP_DEVICE_AE_REFERENCE_INT = "ae_ref"
+        OB_PROP_IR_BRIGHTNESS_INT = "ir_bright"
+        OB_PROP_COLOR_BACKLIGHT_COMPENSATION_INT = "blc"
+
+    class _FakePerm:
+        PERMISSION_READ_WRITE = "rw"
+
+    class _FakeDevice:
+        def __init__(self):
+            self.bools = {"c_ae": True, "d_ae": True}
+            self.ints = {"ae_ref": 0, "ir_bright": 90, "blc": 3}
+
+        def is_property_supported(self, pid, perm):
+            return pid in self.bools or pid in self.ints
+
+        def get_bool_property(self, pid):
+            return self.bools[pid]
+
+        def set_bool_property(self, pid, val):
+            self.bools[pid] = bool(val)
+
+        def get_int_property(self, pid):
+            return self.ints[pid]
+
+        def set_int_property(self, pid, val):
+            self.ints[pid] = int(val)
+
+        def get_int_property_range(self, pid):
+            ranges = {"ae_ref": (0, 1), "ir_bright": (0, 255), "blc": (0, 6)}
+            lo, hi = ranges[pid]
+            return SimpleNamespace(min=lo, max=hi)
+
+    fake_ob = SimpleNamespace(OBPropertyID=_FakeProp, OBPermissionType=_FakePerm)
+    dev = _FakeDevice()
+
+    info, restore = g.apply_exposure_settings(fake_ob, dev, ae_reference=0, ir_brightness=50, color_blc=None)
+    assert info["applied"]["OB_PROP_DEVICE_AE_REFERENCE_INT"] == 0
+    assert info["applied"]["OB_PROP_IR_BRIGHTNESS_INT"] == 50
+    assert dev.ints["ir_bright"] == 50
+    assert dev.ints["blc"] == 2  # 命中环境变量 ORBBEC_G305_COLOR_BLC=2
+
+    g.restore_device_properties(dev, restore)
+    assert dev.ints["ir_bright"] == 90
+    assert dev.ints["blc"] == 3
+    assert dev.ints["ae_ref"] == 0
+
+    monkeypatch.delenv("ORBBEC_G305_COLOR_BLC", raising=False)
+    info2, restore2 = g.apply_exposure_settings(fake_ob, dev, ae_reference=0, ir_brightness=50, color_blc=None)
+    assert dev.ints["blc"] == 3  # 未指定且无环境变量时保持设备原值
+    g.restore_device_properties(dev, restore2)
+    assert dev.ints["ir_bright"] == 90

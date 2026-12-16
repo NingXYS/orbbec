@@ -276,6 +276,115 @@ def _query_device(ob, serial: str):
     raise RuntimeError(f"Configured serial number not found: {serial}")
 
 
+DEFAULT_G305_AE_REFERENCE = 0
+DEFAULT_G305_IR_BRIGHTNESS = 50
+
+
+def _env_optional_int(name: str):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return None
+    return int(str(raw).strip())
+
+
+def resolve_exposure_settings(
+    ae_reference: int | None = None,
+    ir_brightness: int | None = None,
+    color_blc: int | None = None,
+) -> dict:
+    """解析 Gemini 305 共传感器曝光控制参数（显式参数 > 环境变量 > 实测默认值）。
+
+    Gemini 305 彩色与左目深度共用传感器：开启深度后固件默认按 IR 亮度目标
+    (OB_PROP_IR_BRIGHTNESS_INT=90) 驱动共用 AE，在 17~20 cm 近距白板/白夹具下极易过曝；
+    将其降至 50 可在保持自动曝光与 ~90% 深度有效率的同时消除高光过曝。
+    """
+    if ae_reference is None:
+        env_ref = _env_optional_int("ORBBEC_G305_AE_REFERENCE")
+        ae_reference = DEFAULT_G305_AE_REFERENCE if env_ref is None else env_ref
+    if ir_brightness is None:
+        env_irb = _env_optional_int("ORBBEC_G305_IR_BRIGHTNESS")
+        ir_brightness = DEFAULT_G305_IR_BRIGHTNESS if env_irb is None else env_irb
+    if color_blc is None:
+        color_blc = _env_optional_int("ORBBEC_G305_COLOR_BLC")
+    return {
+        "ae_reference": int(ae_reference),
+        "ir_brightness": int(ir_brightness),
+        "color_blc": None if color_blc is None else int(color_blc),
+    }
+
+
+def apply_exposure_settings(
+    ob,
+    device,
+    *,
+    ae_reference: int | None = None,
+    ir_brightness: int | None = None,
+    color_blc: int | None = None,
+) -> tuple[dict, list[tuple[object, str, object]]]:
+    """在开流后应用 Gemini 305 自动曝光联动参数，并返回 (生效信息, 退出恢复列表)。"""
+    target = resolve_exposure_settings(
+        ae_reference=ae_reference,
+        ir_brightness=ir_brightness,
+        color_blc=color_blc,
+    )
+    rw = ob.OBPermissionType.PERMISSION_READ_WRITE
+    applied: dict = {"requested": dict(target), "applied": {}}
+    restore: list[tuple[object, str, object]] = []
+
+    def _set_bool(attr: str, value: bool) -> None:
+        prop_id = getattr(ob.OBPropertyID, attr, None)
+        if prop_id is None:
+            return
+        try:
+            if device.is_property_supported(prop_id, rw):
+                prev = bool(device.get_bool_property(prop_id))
+                restore.append((prop_id, "bool", prev))
+                device.set_bool_property(prop_id, bool(value))
+                applied["applied"][attr] = bool(device.get_bool_property(prop_id))
+        except Exception as exc:
+            applied["applied"][attr] = f"error:{exc}"
+
+    def _set_int(attr: str, value: int) -> None:
+        prop_id = getattr(ob.OBPropertyID, attr, None)
+        if prop_id is None:
+            return
+        try:
+            if device.is_property_supported(prop_id, rw):
+                prev = int(device.get_int_property(prop_id))
+                clamped = int(value)
+                try:
+                    rng = device.get_int_property_range(prop_id)
+                    clamped = max(int(rng.min), min(int(rng.max), clamped))
+                except Exception:
+                    pass
+                restore.append((prop_id, "int", prev))
+                device.set_int_property(prop_id, clamped)
+                applied["applied"][attr] = int(device.get_int_property(prop_id))
+        except Exception as exc:
+            applied["applied"][attr] = f"error:{exc}"
+
+    _set_bool("OB_PROP_COLOR_AUTO_EXPOSURE_BOOL", True)
+    _set_bool("OB_PROP_DEPTH_AUTO_EXPOSURE_BOOL", True)
+    _set_int("OB_PROP_DEVICE_AE_REFERENCE_INT", target["ae_reference"])
+    if target["ae_reference"] == 0:
+        _set_int("OB_PROP_IR_BRIGHTNESS_INT", target["ir_brightness"])
+    if target["color_blc"] is not None:
+        _set_int("OB_PROP_COLOR_BACKLIGHT_COMPENSATION_INT", target["color_blc"])
+    return applied, restore
+
+
+def restore_device_properties(device, restore_records: list[tuple[object, str, object]]) -> None:
+    """按逆序恢复采集前保存的设备属性。"""
+    for prop_id, kind, prev in reversed(restore_records):
+        try:
+            if kind == "int":
+                device.set_int_property(prop_id, int(prev))
+            elif kind == "bool":
+                device.set_bool_property(prop_id, bool(prev))
+        except Exception:
+            pass
+
+
 def _write_json(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -349,7 +458,10 @@ def run_capture(mode: str, args: list[str]) -> int:
     align_filter.set_config_value("GapFillCopy", 0.0)
 
     pipeline.start(config)
+    exp_info: dict = {}
+    exp_restore: list[tuple[object, str, object]] = []
     try:
+        exp_info, exp_restore = apply_exposure_settings(ob, device)
         t_rgb_depth, raw_rot, raw_trans_mm, row_err, col_err, trans_err = _verify_extrinsic(
             ob, color_profile, depth_profile
         )
@@ -401,16 +513,19 @@ def run_capture(mode: str, args: list[str]) -> int:
         info = device.get_device_info()
     finally:
         try:
-            pipeline.stop()
+            restore_device_properties(device, exp_restore)
         finally:
-            if laser_prop is not None and laser_prev is not None:
-                try:
-                    if laser_is_int:
-                        device.set_int_property(laser_prop, int(laser_prev))
-                    else:
-                        device.set_bool_property(laser_prop, bool(laser_prev))
-                except Exception:
-                    pass
+            try:
+                pipeline.stop()
+            finally:
+                if laser_prop is not None and laser_prev is not None:
+                    try:
+                        if laser_is_int:
+                            device.set_int_property(laser_prop, int(laser_prev))
+                        else:
+                            device.set_bool_property(laser_prop, bool(laser_prev))
+                    except Exception:
+                        pass
 
     output.mkdir(parents=True, exist_ok=False)
     if not cv2.imwrite(str(output / "rgb.png"), rgb_image) or not cv2.imwrite(str(output / "depth.png"), depth_arr):
@@ -484,6 +599,7 @@ def run_capture(mode: str, args: list[str]) -> int:
         "robot_pairing": "unpaired_camera_smoke_test; no robot pose collected"
         if smoke
         else "pending_stationary_feedback_verification_by_collector; no hardware timestamp synchronization",
+        "exposure_control": exp_info,
     }
     _write_json(output / "frames.json", frames_doc)
     (output / "COMPLETE").write_text("RGB and SDK SW-aligned Depth saved\n", encoding="utf-8")

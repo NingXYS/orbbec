@@ -129,7 +129,16 @@ def _grab_loop(args, slot: FrameSlot, stop: threading.Event):
     align_filter.set_config_value('TargetDistortion', 1.0)
     align_filter.set_config_value('GapFillCopy', 0.0)
     pipeline.start(config)
+    exp_info: dict = {}
+    exp_restore: list[tuple[object, str, object]] = []
     try:
+        exp_info, exp_restore = g.apply_exposure_settings(
+            ob,
+            device,
+            ae_reference=args.ae_reference,
+            ir_brightness=args.ir_brightness,
+            color_blc=args.color_blc,
+        )
         t_rgb_depth, raw_rot, raw_trans_mm, row_err, col_err, trans_err = g._verify_extrinsic(
             ob, color_profile, depth_profile)
         is_mirrored, same_rgb = g._pipeline_rgb_checks(pipeline, color_profile)
@@ -204,18 +213,22 @@ def _grab_loop(args, slot: FrameSlot, stop: threading.Event):
                 'frame_sync': 'not_requested_explicit_unsynchronized_mode; no exposure synchronization guarantee',
                 'robot_pairing': 'pending_stationary_feedback_verification_by_collector; no hardware timestamp synchronization',
                 'capture_backend': 'camera_daemon_persistent_stream',
+                'exposure_control': exp_info,
             }
             slot.put({'rgb': rgb, 'depth': depth_arr, 'camera_doc': camera_doc, 'frames_doc': frames_doc})
     finally:
         try:
-            pipeline.stop()
+            g.restore_device_properties(device, exp_restore)
         finally:
-            if laser_prop is not None and laser_prev is not None:
-                try:
-                    (device.set_int_property if laser_is_int else device.set_bool_property)(
-                        laser_prop, int(laser_prev) if laser_is_int else bool(laser_prev))
-                except Exception:
-                    pass
+            try:
+                pipeline.stop()
+            finally:
+                if laser_prop is not None and laser_prev is not None:
+                    try:
+                        (device.set_int_property if laser_is_int else device.set_bool_property)(
+                            laser_prop, int(laser_prev) if laser_is_int else bool(laser_prev))
+                    except Exception:
+                        pass
 
 
 def main(argv=None):
@@ -231,6 +244,9 @@ def main(argv=None):
     p.add_argument('--depth-format', default='Y16')
     p.add_argument('--max-pair-delta-us', type=int, default=100000)
     p.add_argument('--warmup-s', type=float, default=1.3)
+    p.add_argument('--ae-reference', type=int, default=None, help='Gemini 305 共传感器 AE 基准（0=IR/Depth, 1=Color；默认 0）')
+    p.add_argument('--ir-brightness', type=int, default=None, help='Gemini 305 IR AE 目标亮度（默认 50，防近距白板过曝）')
+    p.add_argument('--color-blc', type=int, default=None, help='可选：彩色背光补偿 0..6')
     p.add_argument('--socket', default=daemon_ipc.sock_path('ORBBEC_CAMERA_DAEMON_SOCK', daemon_ipc.CAMERA_SOCK))
     args = p.parse_args(argv)
 

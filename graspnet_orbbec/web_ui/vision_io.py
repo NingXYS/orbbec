@@ -25,6 +25,7 @@ COLORMAPS = {
 }
 
 DEFAULT_ASSEMBLY_TARGET_REL = "configs/wire_assembly_fixed_20261106.json"
+DEFAULT_FIXTURES_DIR_REL = "configs/assembly_fixtures"
 DEFAULT_START_POSE_REL = "configs/wire_start_pose.json"
 DEFAULT_TOOL_REL = "configs/wire_tool_piper_x_135mm_00R6.json"
 DEFAULT_BINDING_REL = "configs/wire_handeye_00R6.json"
@@ -787,6 +788,121 @@ class VisionIO:
         )
         return base
 
+    # ── Assembly Fixtures (Schema v2) ────────────────────────────────────
+
+    def resolve_fixture_path(self, fixture_id: str) -> Path:
+        clean = _validate_single_segment(fixture_id, label="fixture_id")
+        if "_backup_" in clean:
+            raise PathValidationError(f"不允许直接操作备份文件: {fixture_id!r}")
+        fixtures_dir = (self.root / DEFAULT_FIXTURES_DIR_REL).resolve()
+        filename = clean if clean.endswith(".json") else f"{clean}.json"
+        target = (fixtures_dir / filename).resolve()
+        if target.parent != fixtures_dir:
+            raise PathValidationError(f"工位路径越界被拒绝: {fixture_id!r}")
+        if not target.is_file():
+            raise FileNotFoundError(f"工位配置文件不存在: {DEFAULT_FIXTURES_DIR_REL}/{filename}")
+        return target
+
+    def _summarize_fixture_file(self, path: Path) -> Dict[str, Any]:
+        rel = str(path.relative_to(self.root))
+        fid_fallback = path.stem
+        base: Dict[str, Any] = {
+            "fixture_id": fid_fallback,
+            "path": rel,
+            "exists": path.is_file(),
+            "valid": False,
+            "error": None,
+            "recorded_at": None,
+            "camera_serial": None,
+            "charuco": None,
+            "slots": [],
+            "latest_homing": {
+                "status": "unhomed",
+                "converged": False,
+                "homed_at": None,
+                "mean_corner_error_px": None,
+                "max_corner_error_px": None,
+                "iterations": 0,
+                "board_shift_mm": None,
+                "board_rot_deg": None,
+            },
+        }
+        try:
+            from arm.assembly_fixture import compute_slot_goal_transform, load_assembly_fixture
+
+            loaded = load_assembly_fixture(path, root=self.root, require_converged=False)
+        except Exception as exc:
+            base["error"] = str(exc)
+            return base
+
+        raw = loaded["data"]
+        homing = loaded["latest_homing"]
+        converged = homing.get("status") == "converged"
+        charuco = loaded["charuco"]
+        slots_summary: List[Dict[str, Any]] = []
+        raw_slots = raw.get("slots") if isinstance(raw.get("slots"), dict) else {}
+        for sid in sorted(loaded["slots"]):
+            slot_info = loaded["slots"][sid]
+            raw_slot = raw_slots.get(sid) if isinstance(raw_slots.get(sid), dict) else {}
+            flange_xyz_mm = None
+            tcp_xyz_mm = None
+            if converged:
+                try:
+                    T_slot_new, _ = compute_slot_goal_transform(loaded, sid, require_converged=True)
+                    flange_xyz_mm = [round(float(v * 1000.0), 2) for v in T_slot_new[:3, 3]]
+                    T_tcp_new = T_slot_new @ loaded["T_flange_grasp"]
+                    tcp_xyz_mm = [round(float(v * 1000.0), 2) for v in T_tcp_new[:3, 3]]
+                except Exception:
+                    pass
+            slots_summary.append(
+                {
+                    "slot_id": sid,
+                    "insertion": slot_info["insertion"],
+                    "fine_offset_tool_m": slot_info["fine_offset_tool_m"],
+                    "taught_at": raw_slot.get("taught_at"),
+                    "flange_xyz_mm": flange_xyz_mm,
+                    "tcp_xyz_mm": tcp_xyz_mm,
+                }
+            )
+
+        base.update(
+            {
+                "fixture_id": loaded["fixture_id"],
+                "valid": True,
+                "recorded_at": raw.get("recorded_at"),
+                "camera_serial": loaded["homing_reference"]["camera_serial"],
+                "charuco": {
+                    "dictionary": charuco["dictionary"],
+                    "squares_x": charuco["squares_x"],
+                    "squares_y": charuco["squares_y"],
+                    "id_offset": charuco["id_offset"],
+                    "marker_ids": charuco["marker_ids"],
+                },
+                "slots": slots_summary,
+                "latest_homing": {
+                    "status": homing.get("status", "unhomed"),
+                    "converged": converged,
+                    "homed_at": homing.get("homed_at"),
+                    "mean_corner_error_px": homing.get("mean_corner_error_px"),
+                    "max_corner_error_px": homing.get("max_corner_error_px"),
+                    "iterations": homing.get("iterations", 0),
+                    "board_shift_mm": homing.get("board_shift_mm"),
+                    "board_rot_deg": homing.get("board_rot_deg"),
+                },
+            }
+        )
+        return base
+
+    def list_assembly_fixtures(self) -> List[Dict[str, Any]]:
+        fixtures_dir = self.root / DEFAULT_FIXTURES_DIR_REL
+        if not fixtures_dir.is_dir():
+            return []
+        files = sorted(
+            p for p in fixtures_dir.glob("*.json")
+            if p.is_file() and "_backup_" not in p.stem
+        )
+        return [self._summarize_fixture_file(p) for p in files]
+
     def get_poses_summary(self) -> Dict[str, Any]:
         return {
             "start_pose": self._summarize_pose_file(
@@ -809,6 +925,7 @@ class VisionIO:
                     "4. 记录完成后必须退出示教模式。",
                 ],
             ),
+            "assembly_fixtures": self.list_assembly_fixtures(),
         }
 
     # ── Reports ──────────────────────────────────────────────────────────

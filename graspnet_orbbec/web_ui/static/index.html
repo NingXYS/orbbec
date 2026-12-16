@@ -101,6 +101,40 @@
           </div>
         </section>
 
+        <!-- 1.5 台面视觉归零（Visual Homing 工位）卡片 -->
+        <section class="card">
+          <div class="card-header">
+            <div class="card-title">台面视觉归零（ChArUco 工位）</div>
+            <span class="badge" id="badge-fixture-homing">读取中</span>
+          </div>
+          <div class="card-body">
+            <div class="selector-row" style="gap:6px;">
+              <label class="select-group" style="flex:1;">
+                <span>工位</span>
+                <select class="ctrl-select" id="sel-fixture"></select>
+              </label>
+              <label class="select-group" style="flex:1;">
+                <span>孔位</span>
+                <select class="ctrl-select" id="sel-fixture-slot"></select>
+              </label>
+            </div>
+            <div class="pose-summary-grid mono" id="fixture-summary-grid">
+              <div class="kv-line"><span class="k">最近归零</span><span class="v" id="fx-homed-at">—</span></div>
+              <div class="kv-line"><span class="k">角点残差</span><span class="v" id="fx-residual">—</span></div>
+              <div class="kv-line"><span class="k">台面偏置</span><span class="v" id="fx-shift">—</span></div>
+              <div class="kv-line"><span class="k">插装/退刀</span><span class="v" id="fx-insertion">—</span></div>
+              <div class="kv-line"><span class="k">孔位 TCP</span><span class="v" id="fx-slot-tcp">—</span></div>
+            </div>
+            <div class="guide-note">
+              移台后点击【一键重定位台面】，眼在手相机将自动迭代归零 ChArUco 标定片并无手眼误差更新全部孔位；未收敛绝不覆盖旧配置。
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-sm" id="btn-home-fixture-plan" disabled>仅规划归零</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-home-fixture-exec" disabled>一键重定位台面</button>
+            </div>
+          </div>
+        </section>
+
         <!-- 2. 装配终点卡片 -->
         <section class="card">
           <div class="card-header">
@@ -140,11 +174,19 @@
             <div class="switch-list">
               <label class="switch-item">
                 <div class="switch-label">
-                  <strong>启用固定装配转移</strong>
-                  <span>夹取抬升后沿 base_link -Y 直线 30mm 进入装配点</span>
+                  <strong>启用装配转移</strong>
+                  <span id="sw-assembly-desc">夹取抬升后沿 base_link -Y 直线 30mm 进入装配点</span>
                 </div>
                 <input type="checkbox" class="toggle-input" id="sw-assembly" checked />
               </label>
+
+              <div class="kv-line" id="assembly-mode-row" style="padding:2px 2px 4px; align-items:center;">
+                <span class="k" style="font-size:12px;">装配来源</span>
+                <select class="ctrl-select" id="sel-assembly-mode" style="max-width:210px; font-size:12px;">
+                  <option value="fixture">视觉归零工位 (link6 -Y/-Z)</option>
+                  <option value="fixed">固定装配终点 (base_link -Y/+Y)</option>
+                </select>
+              </div>
 
               <label class="switch-item">
                 <div class="switch-label">
@@ -157,10 +199,15 @@
               <label class="switch-item">
                 <div class="switch-label">
                   <strong>装配完成后自动回开始位置</strong>
-                  <span>先沿 +Y 直线退刀 30mm，再关节规划回开始位</span>
+                  <span id="sw-return-desc">先沿 +Y 直线退刀 30mm，再关节规划回开始位</span>
                 </div>
                 <input type="checkbox" class="toggle-input" id="sw-return-start" />
               </label>
+            </div>
+
+            <!-- 联动提示：视觉归零工位未收敛 -->
+            <div class="alert err hidden" id="warn-fixture-unhomed">
+              当前所选工位尚未完成视觉归零收敛，请先点击上方【一键重定位台面】后再执行装配。
             </div>
 
             <!-- 联动安全警告条：回开始位开 & 自动松爪关 -->
@@ -386,7 +433,7 @@
               <div class="stage-chip" data-stage="assembly_entry">7. 装配入口</div>
               <div class="stage-chip" data-stage="assembly">8. 装配末段</div>
               <div class="stage-chip" data-stage="gripper_release">9. 松爪</div>
-              <div class="stage-chip" data-stage="assembly_retract">10. +Y退刀</div>
+              <div class="stage-chip" data-stage="assembly_retract">10. 直线退刀</div>
               <div class="stage-chip" data-stage="return_start">11. 回起始位</div>
             </div>
             <div class="kv-line" style="font-size:11px;">

@@ -731,4 +731,250 @@ def test_report_preserves_null_physical_motion_and_static_assets_served(tmp_path
         for asset in ("/", "/static/styles.css", "/static/app.js", "/static/canvas_viewer.js"):
             resp = client.get(asset)
             assert resp.status_code == 200, f"{asset} returned {resp.status_code}"
+        html = client.get("/").text
+        for elem_id in ("btn-home-fixture-exec", "btn-home-fixture-plan", "sel-fixture", "sel-fixture-slot", "sel-assembly-mode"):
+            assert elem_id in html
+
+
+def test_web_ui_fixtures_api_homing_and_grasp_wiring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Phase 3 Web 上位机：工位列表、一键重定位台面门控、与 moveit-grasp/auto-grasp 工位模式联调。"""
+    fake_root = tmp_path / "proj"
+    (fake_root / "configs" / "assembly_fixtures").mkdir(parents=True)
+    (fake_root / "scripts").mkdir(parents=True)
+    (fake_root / "output" / "wire_grasp").mkdir(parents=True)
+
+    # 复制真实工具文件、固定装配与开始位
+    tool_rel = "configs/wire_tool_piper_x_135mm_00R6.json"
+    shutil.copy(ROOT / tool_rel, fake_root / tool_rel)
+    shutil.copy(ROOT / "configs" / "wire_tool_piper_x_135mm.json", fake_root / "configs" / "wire_tool_piper_x_135mm.json")
+    asm_path = fake_root / "configs" / "wire_assembly_fixed_20261106.json"
+    shutil.copy(ROOT / "configs" / "wire_assembly_fixed_20261106.json", asm_path)
+    sp_data = json.loads(asm_path.read_text(encoding="utf-8"))
+    sp_data["target_id"] = "wire_start_pose_phase3"
+    sp_data.pop("final_approach", None)
+    (fake_root / "configs" / "wire_start_pose.json").write_text(json.dumps(sp_data, indent=2), encoding="utf-8")
+
+    # 构造两个 Schema v2 工位（fixture_left 已收敛，fixture_center 未归零）+ 一个备份文件（应被自动忽略）
+    from arm.handeye_bridge import sha256 as _sha256
+
+    tool_sha = _sha256(fake_root / tool_rel)
+    eye = np.eye(4).tolist()
+    ref_corners = {str(r * 3 + c): [580.0 + c * 40.0, 340.0 + r * 40.0] for r in range(3) for c in range(3)}
+
+    def _fixture_doc(fid: str, id_offset: int, converged: bool):
+        return {
+            "schema_version": 2,
+            "fixture_id": fid,
+            "robot_model": "piper_x",
+            "reference_frame": "base_link",
+            "tool": {"file": tool_rel, "sha256": tool_sha},
+            "charuco": {
+                "dictionary": "DICT_4X4_50",
+                "squares_x": 4,
+                "squares_y": 4,
+                "square_length_m": 0.016,
+                "marker_length_m": 0.012,
+                "id_offset": id_offset,
+                "expected_corner_count": 9,
+            },
+            "homing_reference": {
+                "T_base_flange_photo0": eye,
+                "joint_positions_rad_photo0": [0.5, 1.5, -2.0, 0.3, 0.5, 0.2],
+                "reference_corners_px": ref_corners,
+                "camera_serial": "CV2C861000R6",
+                "image_size_wh": [1280, 800],
+            },
+            "slots": {
+                "row0_col0": {
+                    "T_photo0_flange_slot": eye,
+                    "seed_joint_positions_rad": [0.5, 1.5, -2.0, 0.3, 0.5, 0.2],
+                    "fine_offset_tool_m": [0.0, 0.0, 0.0],
+                    "insertion": {
+                        "approach_frame": "link6",
+                        "approach_axis": "y",
+                        "approach_direction": -1,
+                        "approach_distance_m": 0.030,
+                        "max_speed_m_s": 0.010,
+                        "pre_rotation_deg": 0.0,
+                        "rotation_pivot": "grasp_tcp",
+                        "retract_frame": "link6",
+                        "retract_axis": "z",
+                        "retract_direction": -1,
+                        "retract_distance_m": 0.040,
+                        "retract_speed_m_s": 0.030,
+                    },
+                }
+            },
+            "latest_homing": (
+                {
+                    "status": "converged",
+                    "homed_at": "2026-12-15T21:23:23+08:00",
+                    "T_base_flange_photo_new": eye,
+                    "mean_corner_error_px": 0.92,
+                    "max_corner_error_px": 1.18,
+                    "iterations": 4,
+                    "board_shift_mm": 12.5,
+                    "board_rot_deg": 0.4,
+                }
+                if converged
+                else {
+                    "status": "unhomed",
+                    "homed_at": None,
+                    "T_base_flange_photo_new": None,
+                    "mean_corner_error_px": None,
+                    "max_corner_error_px": None,
+                    "iterations": 0,
+                    "board_shift_mm": None,
+                    "board_rot_deg": None,
+                }
+            ),
+        }
+
+    (fake_root / "configs/assembly_fixtures/fixture_left.json").write_text(
+        json.dumps(_fixture_doc("fixture_left", 0, True), indent=2), encoding="utf-8"
+    )
+    (fake_root / "configs/assembly_fixtures/fixture_center.json").write_text(
+        json.dumps(_fixture_doc("fixture_center", 10, False), indent=2), encoding="utf-8"
+    )
+    (fake_root / "configs/assembly_fixtures/fixture_left_backup_20261215.json").write_text(
+        json.dumps(_fixture_doc("fixture_left", 0, False), indent=2), encoding="utf-8"
+    )
+
+    for script_name in ("home_assembly_fixture.sh", "run_moveit_wire_grasp.sh", "run_auto_wire_grasp.sh"):
+        (fake_root / "scripts" / script_name).write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+
+    # 拷贝一个含 ready 候选的真实识别目录
+    real_recs = vision_io.VisionIO(ROOT).list_recognitions(limit=20)
+    src_rec_item = next(r for r in real_recs if r["ready_count"] > 0 and r["source_group"] == "wire_grasp")
+    src_rec_dir = ROOT / src_rec_item["path"]
+    dst_rec_dir = fake_root / "output" / "wire_grasp" / src_rec_dir.name
+    dst_rec_dir.mkdir(parents=True)
+    shutil.copy(src_rec_dir / "recognition.json", dst_rec_dir / "recognition.json")
+    ready_cand_id = src_rec_item["best_candidate_id"]
+
+    app = server.create_app(
+        project_root=fake_root,
+        enable_ros_bridge=False,
+        start_background_threads=False,
+    )
+    captured_calls = []
+
+    def _fake_start_task(**kwargs):
+        captured_calls.append(kwargs)
+        return {
+            "running": False,
+            "task_id": "mock_phase3_task",
+            "kind": kwargs["kind"],
+            "label": kwargs["label"],
+            "status": "succeeded",
+            "command": list(kwargs["cmd"]),
+        }
+
+    monkeypatch.setattr(app.state.proc_mgr, "start_task", _fake_start_task)
+
+    with TestClient(app) as client:
+        # 1) GET /api/fixtures & /api/poses 忽略 backup，正确摘要 converged/unhomed
+        fx_resp = client.get("/api/fixtures")
+        assert fx_resp.status_code == 200
+        items = fx_resp.json()["items"]
+        assert [it["fixture_id"] for it in items] == ["fixture_center", "fixture_left"]
+        left = next(it for it in items if it["fixture_id"] == "fixture_left")
+        center = next(it for it in items if it["fixture_id"] == "fixture_center")
+        assert left["valid"] is True and left["latest_homing"]["converged"] is True
+        assert left["slots"][0]["tcp_xyz_mm"] is not None
+        assert center["valid"] is True and center["latest_homing"]["converged"] is False
+
+        poses = client.get("/api/poses").json()
+        assert len(poses["assembly_fixtures"]) == 2
+
+        # 2) POST /api/tasks/home-fixture 安全门控与命令拼装
+        assert client.post("/api/tasks/home-fixture", json={"fixture_id": "../etc", "execute": False}).status_code == 400
+        assert client.post("/api/tasks/home-fixture", json={"fixture_id": "fixture_left_backup_20261215", "execute": False}).status_code == 400
+        assert client.post("/api/tasks/home-fixture", json={"fixture_id": "missing_fx", "execute": False}).status_code == 404
+        r_no_confirm = client.post("/api/tasks/home-fixture", json={"fixture_id": "fixture_left", "execute": True, "confirm": False})
+        assert r_no_confirm.status_code == 400
+        assert "operator_confirmation_required" in r_no_confirm.json()["blockers"]
+
+        r_home_plan = client.post("/api/tasks/home-fixture", json={"fixture_id": "fixture_left", "execute": False})
+        assert r_home_plan.status_code == 202
+        call_plan = captured_calls[-1]
+        assert any(str(c).endswith("home_assembly_fixture.sh") for c in call_plan["cmd"])
+        assert "--execute" not in call_plan["cmd"]
+        assert call_plan["poses_changed_on_success"] is True
+
+        r_home_exec = client.post("/api/tasks/home-fixture", json={"fixture_id": "fixture_left", "execute": True, "confirm": True})
+        assert r_home_exec.status_code == 202
+        call_exec = captured_calls[-1]
+        assert "--execute" in call_exec["cmd"]
+        assert "configs/assembly_fixtures/fixture_left.json" in call_exec["cmd"]
+
+        # 3) moveit-grasp & auto-grasp：未归零工位阻断，已归零工位正确传 --assembly-fixture --slot
+        r_unhomed = client.post(
+            "/api/tasks/moveit-grasp",
+            json={
+                "recognition_id": src_rec_dir.name,
+                "candidate_id": ready_cand_id,
+                "execute": False,
+                "use_assembly": True,
+                "assembly_mode": "fixture",
+                "fixture_id": "fixture_center",
+                "slot_id": "row0_col0",
+            },
+        )
+        assert r_unhomed.status_code == 400
+        assert "assembly_fixture_not_homed" in r_unhomed.json()["blockers"]
+
+        r_grasp_fx = client.post(
+            "/api/tasks/moveit-grasp",
+            json={
+                "recognition_id": src_rec_dir.name,
+                "candidate_id": ready_cand_id,
+                "execute": True,
+                "confirm": True,
+                "use_assembly": True,
+                "assembly_mode": "fixture",
+                "fixture_id": "fixture_left",
+                "slot_id": "row0_col0",
+                "release_after_assembly": True,
+                "return_to_start": True,
+            },
+        )
+        assert r_grasp_fx.status_code == 202
+        cmd_fx = captured_calls[-1]["cmd"]
+        assert "--assembly-fixture" in cmd_fx and "configs/assembly_fixtures/fixture_left.json" in cmd_fx
+        assert "--slot" in cmd_fx and "row0_col0" in cmd_fx
+        assert "--assembly-target" not in cmd_fx
+        assert "--release-after-assembly" in cmd_fx and "--return-to-start" in cmd_fx
+
+        r_auto_unhomed = client.post(
+            "/api/tasks/auto-grasp",
+            json={
+                "execute": False,
+                "use_assembly": True,
+                "assembly_mode": "fixture",
+                "fixture_id": "fixture_center",
+                "slot_id": "row0_col0",
+            },
+        )
+        assert r_auto_unhomed.status_code == 400
+        assert "assembly_fixture_not_homed" in r_auto_unhomed.json()["blockers"]
+
+        r_auto_fx = client.post(
+            "/api/tasks/auto-grasp",
+            json={
+                "execute": False,
+                "use_assembly": True,
+                "assembly_mode": "fixture",
+                "fixture_id": "fixture_left",
+                "slot_id": "row0_col0",
+                "release_after_assembly": True,
+                "return_to_start": True,
+            },
+        )
+        assert r_auto_fx.status_code == 202
+        cmd_auto = captured_calls[-1]["cmd"]
+        assert any(str(c).endswith("run_auto_wire_grasp.sh") for c in cmd_auto)
+        assert "--assembly-fixture" in cmd_auto and "configs/assembly_fixtures/fixture_left.json" in cmd_auto
+        assert "--slot" in cmd_auto and "row0_col0" in cmd_auto
+        assert "--assembly-target" not in cmd_auto
 

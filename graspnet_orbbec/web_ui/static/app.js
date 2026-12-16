@@ -53,7 +53,11 @@ function fmtTimeShort(isoOrEpoch) {
 const state = {
   sseConnected: false,
   status: null, // { can0, driver, telemetry, task, poses, safety }
-  poses: { start_pose: null, assembly_target: null },
+  poses: { start_pose: null, assembly_target: null, assembly_fixtures: [] },
+  assemblyMode: 'fixed', // 'fixed' | 'fixture'（若存在有效工位首次加载会自动切到 'fixture'）
+  assemblyModeUserChosen: false,
+  selectedFixtureId: '',
+  selectedSlotId: 'row0_col0',
 
   mode: 'step', // 'step' | 'auto'
   switches: {
@@ -304,8 +308,177 @@ function renderTopbar() {
   }
 }
 
+function getAssemblyFixtures() {
+  return Array.isArray(state.poses?.assembly_fixtures) ? state.poses.assembly_fixtures : [];
+}
+
+function getSelectedFixture() {
+  const list = getAssemblyFixtures();
+  if (!list.length) return null;
+  return list.find((f) => f.fixture_id === state.selectedFixtureId) || list[0];
+}
+
+function getSelectedFixtureSlot() {
+  const fx = getSelectedFixture();
+  if (!fx || !Array.isArray(fx.slots) || !fx.slots.length) return null;
+  return fx.slots.find((s) => s.slot_id === state.selectedSlotId) || fx.slots[0];
+}
+
+function getAssemblyRequestPayload() {
+  if (!state.switches.use_assembly) {
+    return { use_assembly: false };
+  }
+  if (state.assemblyMode === 'fixture') {
+    const fx = getSelectedFixture();
+    const sl = getSelectedFixtureSlot();
+    return {
+      use_assembly: true,
+      assembly_mode: 'fixture',
+      fixture_id: fx ? fx.fixture_id : state.selectedFixtureId || null,
+      slot_id: sl ? sl.slot_id : state.selectedSlotId || 'row0_col0',
+    };
+  }
+  return {
+    use_assembly: true,
+    assembly_mode: 'fixed',
+  };
+}
+
+function renderFixtureCard() {
+  const fixtures = getAssemblyFixtures();
+  const selFx = $('sel-fixture');
+  const selSlot = $('sel-fixture-slot');
+  const badge = $('badge-fixture-homing');
+  const btnPlan = $('btn-home-fixture-plan');
+  const btnExec = $('btn-home-fixture-exec');
+  if (!selFx || !selSlot || !badge) return;
+
+  const taskRunning = Boolean(state.status?.task?.running);
+  const online = Boolean(state.status?.telemetry?.online);
+  const inTeach = Boolean(state.status?.telemetry?.arm_status?.in_teach_mode);
+  const enabled = state.status?.telemetry?.enabled === true;
+
+  // 若存在有效工位且用户尚未手动切模式，优先展示视觉归零工位模式
+  if (!state.assemblyModeUserChosen) {
+    const anyValid = fixtures.some((f) => f.valid && Array.isArray(f.slots) && f.slots.length > 0);
+    state.assemblyMode = anyValid ? 'fixture' : 'fixed';
+  }
+
+  if (!fixtures.length) {
+    state.selectedFixtureId = '';
+    state.selectedSlotId = 'row0_col0';
+    selFx.innerHTML = '<option value="">无已建档工位</option>';
+    selSlot.innerHTML = '<option value="">—</option>';
+    selFx.disabled = true;
+    selSlot.disabled = true;
+    badge.className = 'badge';
+    badge.textContent = '未建档';
+    $('fx-homed-at').textContent = '请先运行 teach_assembly_fixture.sh 建档';
+    $('fx-residual').textContent = '—';
+    $('fx-shift').textContent = '—';
+    $('fx-insertion').textContent = '—';
+    $('fx-slot-tcp').textContent = '—';
+    if (btnPlan) btnPlan.disabled = true;
+    if (btnExec) btnExec.disabled = true;
+    return;
+  }
+
+  if (!fixtures.some((f) => f.fixture_id === state.selectedFixtureId)) {
+    state.selectedFixtureId = fixtures[0].fixture_id;
+  }
+  const fx = getSelectedFixture();
+
+  const fxHtml = fixtures
+    .map((f) => {
+      const ids = f.charuco?.marker_ids;
+      const idRange = Array.isArray(ids) && ids.length ? ` (ID ${ids[0]}-${ids[ids.length - 1]})` : '';
+      return `<option value="${escapeHtml(f.fixture_id)}">${escapeHtml(f.fixture_id + idRange)}</option>`;
+    })
+    .join('');
+  if (selFx.dataset.sig !== fxHtml) {
+    selFx.innerHTML = fxHtml;
+    selFx.dataset.sig = fxHtml;
+  }
+  selFx.value = fx.fixture_id;
+  selFx.disabled = taskRunning;
+
+  const slots = Array.isArray(fx.slots) ? fx.slots : [];
+  if (slots.length > 0) {
+    if (!slots.some((s) => s.slot_id === state.selectedSlotId)) {
+      state.selectedSlotId = slots[0].slot_id;
+    }
+    const slHtml = slots
+      .map((s) => `<option value="${escapeHtml(s.slot_id)}">${escapeHtml(s.slot_id)}</option>`)
+      .join('');
+    if (selSlot.dataset.sig !== slHtml) {
+      selSlot.innerHTML = slHtml;
+      selSlot.dataset.sig = slHtml;
+    }
+    selSlot.value = state.selectedSlotId;
+    selSlot.disabled = taskRunning;
+  } else {
+    state.selectedSlotId = '';
+    selSlot.innerHTML = '<option value="">未示教孔位</option>';
+    selSlot.dataset.sig = '';
+    selSlot.disabled = true;
+  }
+
+  const slot = getSelectedFixtureSlot();
+  const lh = fx.latest_homing || {};
+  if (!fx.valid) {
+    badge.className = 'badge err';
+    badge.textContent = '配置无效';
+    $('fx-homed-at').textContent = fx.error || '校验失败';
+    $('fx-residual').textContent = '—';
+    $('fx-shift').textContent = '—';
+    $('fx-insertion').textContent = '—';
+    $('fx-slot-tcp').textContent = '—';
+  } else if (lh.converged) {
+    badge.className = 'badge ok';
+    badge.textContent = `已收敛 · ${fmtNum(lh.mean_corner_error_px, 2)}px`;
+    $('fx-homed-at').textContent = fmtTimeShort(lh.homed_at);
+    $('fx-residual').textContent = `mean ${fmtNum(lh.mean_corner_error_px, 3)} / max ${fmtNum(lh.max_corner_error_px, 3)} px (${lh.iterations || 0}步)`;
+    $('fx-shift').textContent = `平移 ${fmtNum(lh.board_shift_mm, 2)} mm / 旋转 ${fmtNum(lh.board_rot_deg, 2)}°`;
+  } else {
+    badge.className = 'badge warn';
+    badge.textContent = '未归零';
+    $('fx-homed-at').textContent = '尚未执行视觉归零';
+    $('fx-residual').textContent = '—';
+    $('fx-shift').textContent = '—';
+  }
+
+  if (fx.valid && slot?.insertion) {
+    const ins = slot.insertion;
+    const aSign = ins.approach_direction < 0 ? '-' : '+';
+    const rSign = ins.retract_direction < 0 ? '-' : '+';
+    $('fx-insertion').textContent = `${ins.approach_frame} ${aSign}${String(ins.approach_axis || 'y').toUpperCase()} ${fmtNum((ins.approach_distance_m || 0) * 1000, 0)}mm / ${rSign}${String(ins.retract_axis || 'z').toUpperCase()} ${fmtNum((ins.retract_distance_m || 0) * 1000, 0)}mm`;
+    $('fx-slot-tcp').textContent = slot.tcp_xyz_mm ? fmtVec3(slot.tcp_xyz_mm, 1, ' mm') : '归零后计算';
+  } else if (fx.valid) {
+    $('fx-insertion').textContent = '未示教孔位';
+    $('fx-slot-tcp').textContent = '—';
+  }
+
+  const fxValid = Boolean(fx && fx.valid);
+  if (btnPlan) btnPlan.disabled = !fxValid || taskRunning;
+  if (btnExec) {
+    btnExec.disabled = !fxValid || taskRunning || !online || inTeach || !enabled;
+    if (!fxValid) {
+      btnExec.title = '工位配置无效';
+    } else if (!online) {
+      btnExec.title = '机械臂离线，请先启动官方驱动';
+    } else if (inTeach) {
+      btnExec.title = '机械臂处于示教模式，请先切回 CAN 模式';
+    } else if (!enabled) {
+      btnExec.title = '机械臂未使能，请先点击顶部【使能】';
+    } else {
+      btnExec.title = '一键视觉归零当前工位（眼在手 ChArUco 闭环收敛并原子更新孔位）';
+    }
+  }
+}
+
 /* ==================== 左侧点位与开关渲染 ==================== */
 function renderPoses() {
+  renderFixtureCard();
   const sp = state.poses.start_pose;
   const ap = state.poses.assembly_target;
   const taskRunning = Boolean(state.status?.task?.running);
@@ -434,8 +607,20 @@ function computeExecutionBlockers() {
     }
   }
 
-  if (state.switches.use_assembly && !(ap && ap.configured && ap.valid)) {
-    blockers.push('已启用固定装配转移，但装配终点配置无效或缺失');
+  if (state.switches.use_assembly) {
+    if (state.assemblyMode === 'fixture') {
+      const fx = getSelectedFixture();
+      const sl = getSelectedFixtureSlot();
+      if (!fx || !fx.valid) {
+        blockers.push('已选择视觉归零工位装配，但未找到有效的工位配置');
+      } else if (!fx.latest_homing?.converged) {
+        blockers.push(`工位 ${fx.fixture_id} 尚未完成视觉归零收敛，请先点击【一键重定位台面】`);
+      } else if (!sl) {
+        blockers.push(`工位 ${fx.fixture_id} 尚未示教目标孔位`);
+      }
+    } else if (!(ap && ap.configured && ap.valid)) {
+      blockers.push('已启用固定装配转移，但装配终点配置无效或缺失');
+    }
   }
   if (state.switches.return_to_start && !(sp && sp.configured && sp.valid)) {
     blockers.push('已启用自动回开始位置，但尚未示教记录 wire_start_pose.json');
@@ -496,6 +681,34 @@ function renderWorkflowWarningsAndGates() {
     swReturn.checked = state.switches.return_to_start;
   }
 
+  const selAsmMode = $('sel-assembly-mode');
+  if (selAsmMode) {
+    selAsmMode.value = state.assemblyMode;
+    selAsmMode.disabled = !state.switches.use_assembly || Boolean(state.status?.task?.running);
+  }
+  const fx = getSelectedFixture();
+  const sl = getSelectedFixtureSlot();
+  const isFixtureMode = state.switches.use_assembly && state.assemblyMode === 'fixture';
+  const fixtureReady = Boolean(fx && fx.valid && fx.latest_homing?.converged && sl);
+
+  const asmDesc = $('sw-assembly-desc');
+  const retDesc = $('sw-return-desc');
+  if (asmDesc) {
+    asmDesc.textContent = isFixtureMode
+      ? `工位 ${fx ? fx.fixture_id : '—'}:${sl ? sl.slot_id : '—'} · 沿 link6 -Y 恒速直线 30mm 插入`
+      : '夹取抬升后沿 base_link -Y 直线 30mm 进入固定装配点';
+  }
+  if (retDesc) {
+    retDesc.textContent = isFixtureMode
+      ? '先沿工具系 link6 -Z 垂直退刀 40mm，再关节规划回开始位'
+      : '先沿 base_link +Y 直线退刀 30mm，再关节规划回开始位';
+  }
+
+  const warnFxUnhomed = $('warn-fixture-unhomed');
+  if (warnFxUnhomed) {
+    warnFxUnhomed.classList.toggle('hidden', !(isFixtureMode && !fixtureReady));
+  }
+
   // 安全警告联动
   const showClosedReturnWarn =
     state.switches.use_assembly &&
@@ -536,6 +749,7 @@ function renderWorkflowWarningsAndGates() {
     Boolean(state.selectedRecognitionId) &&
     Boolean(cand) &&
     cand.status === 'base_frame_preview_ready' &&
+    (!isFixtureMode || fixtureReady) &&
     (!state.switches.return_to_start || spReady);
   $('btn-step-plan').disabled = !canPlan;
 
@@ -572,7 +786,10 @@ function renderWorkflowWarningsAndGates() {
     list.innerHTML = '';
   }
 
-  $('btn-auto-run').disabled = taskRunning || (state.switches.return_to_start && !spReady);
+  $('btn-auto-run').disabled =
+    taskRunning ||
+    (isFixtureMode && !fixtureReady) ||
+    (state.switches.return_to_start && !spReady);
 }
 
 /* ==================== 右栏遥测、任务进度、报告与日志 ==================== */
@@ -1300,14 +1517,27 @@ function openCan0HelpModal() {
 
 function buildSwitchChecklistHtml() {
   const sw = state.switches;
+  const isFix = sw.use_assembly && state.assemblyMode === 'fixture';
+  const fx = getSelectedFixture();
+  const sl = getSelectedFixtureSlot();
+  const asmText = !sw.use_assembly
+    ? '关闭（仅抓取抬升）'
+    : isFix
+    ? `视觉归零工位 ${fx?.fixture_id || '—'}:${sl?.slot_id || '—'}（link6 -Y 30mm）`
+    : '固定装配终点（base_link -Y 30mm）';
+  const retractText = !sw.return_to_start
+    ? '关闭'
+    : isFix
+    ? '开启（先 link6 -Z 退刀 40mm，再回开始位）'
+    : '开启（先 base_link +Y 退刀 30mm，再回开始位）';
   const rows = [
-    ['启用固定装配转移', sw.use_assembly ? '开启（夹取抬升后 -Y 直线 30mm 进装配点）' : '关闭（仅抓取抬升）', sw.use_assembly ? 'ok' : ''],
+    ['启用装配转移', asmText, sw.use_assembly ? 'ok' : ''],
     ['装配到位后自动松爪', sw.release_after_assembly ? '开启（装配稳定验收后打开夹爪）' : '关闭（保持夹持不松爪）', sw.release_after_assembly ? 'warn' : ''],
-    ['装配完成后自动回开始位置', sw.return_to_start ? '开启（先 +Y 直线退刀 30mm，再回开始位）' : '关闭', sw.return_to_start ? 'warn' : ''],
+    ['装配完成后自动回开始位置', retractText, sw.return_to_start ? 'warn' : ''],
   ];
   const closedReturnAlert =
     sw.use_assembly && sw.return_to_start && !sw.release_after_assembly
-      ? `<div class="alert warn"><strong>高注意警告：</strong>已启用“自动回开始位”但未开启“自动松爪”，机械臂将保持夹持状态沿 +Y 退刀并返回开始位（仅用于空跑/验证）！</div>`
+      ? `<div class="alert warn"><strong>高注意警告：</strong>已启用“自动回开始位”但未开启“自动松爪”，机械臂将保持夹持状态直线退刀并返回开始位（仅用于空跑/验证）！</div>`
       : '';
 
   return `
@@ -1321,6 +1551,49 @@ function buildSwitchChecklistHtml() {
     </div>
     ${closedReturnAlert}
   `;
+}
+
+function openConfirmHomeFixtureModal() {
+  const fx = getSelectedFixture();
+  if (!fx || !fx.valid) return;
+  const ids = fx.charuco?.marker_ids;
+  const idRange = Array.isArray(ids) && ids.length ? `ID ${ids[0]}–${ids[ids.length - 1]}` : '—';
+  openModal({
+    title: `二次确认：一键重定位台面 [${fx.fixture_id}]`,
+    bodyHtml: `
+      <div class="alert warn">
+        即将驱动机械臂飞至名义拍照位并运行 <strong>ChArUco 眼在手视觉归零闭环（--execute）</strong>。若标定片略偏出视野，将自动执行 3×3 平面微搜寻；未收敛时 Fail-Closed 中止，绝不覆盖旧配置。
+      </div>
+      <div class="confirm-checklist mono">
+        <div class="kv-line"><span class="k">工位 ID</span><span class="v">${escapeHtml(fx.fixture_id)}</span></div>
+        <div class="kv-line"><span class="k">配置文件</span><span class="v">${escapeHtml(fx.path)}</span></div>
+        <div class="kv-line"><span class="k">ChArUco ID 段</span><span class="v">${escapeHtml(idRange)}（严格防串扰隔离）</span></div>
+        <div class="kv-line"><span class="k">孔位数量</span><span class="v">${Array.isArray(fx.slots) ? fx.slots.length : 0} 个</span></div>
+      </div>
+      <div class="alert err">
+        请确认：工作台标定片无遮挡、机械臂已使能且退出示教模式、运动空间无障碍物、<strong>实体急停按钮触手可及</strong>！
+      </div>
+    `,
+    buttons: [
+      { label: '取消', className: 'btn-ghost' },
+      {
+        label: '确认一键重定位台面',
+        className: 'btn-primary',
+        onClick: async () => {
+          try {
+            await apiPost('/api/tasks/home-fixture', {
+              fixture_id: fx.fixture_id,
+              execute: true,
+              confirm: true,
+            });
+            showToast(`已启动台面视觉归零 [${fx.fixture_id}]（约 15–30 秒）`, 'info', 5000);
+          } catch (err) {
+            showToast(err.message, 'err');
+          }
+        },
+      },
+    ],
+  });
 }
 
 function openConfirmWakeGripperModal() {
@@ -1428,7 +1701,7 @@ function openConfirmExecuteGraspModal() {
               candidate_id: cand.candidate_id,
               execute: true,
               confirm: true,
-              use_assembly: state.switches.use_assembly,
+              ...getAssemblyRequestPayload(),
               release_after_assembly: state.switches.release_after_assembly,
               return_to_start: state.switches.return_to_start,
               allow_nominal_urdf_tool: false,
@@ -1502,7 +1775,7 @@ function openAutoModeConfirmModal() {
               execute,
               auto_enable: autoEnable,
               confirm: true,
-              use_assembly: state.switches.use_assembly,
+              ...getAssemblyRequestPayload(),
               release_after_assembly: state.switches.release_after_assembly,
               return_to_start: state.switches.return_to_start,
             });
@@ -1783,6 +2056,40 @@ function bindUIEvents() {
     }
   });
 
+  // 视觉归零工位控制
+  $('sel-fixture')?.addEventListener('change', (e) => {
+    state.selectedFixtureId = e.target.value;
+    renderPoses();
+  });
+
+  $('sel-fixture-slot')?.addEventListener('change', (e) => {
+    state.selectedSlotId = e.target.value;
+    renderPoses();
+  });
+
+  $('sel-assembly-mode')?.addEventListener('change', (e) => {
+    state.assemblyMode = e.target.value === 'fixture' ? 'fixture' : 'fixed';
+    state.assemblyModeUserChosen = true;
+    renderWorkflowWarningsAndGates();
+  });
+
+  $('btn-home-fixture-plan')?.addEventListener('click', async () => {
+    const fx = getSelectedFixture();
+    if (!fx) return;
+    try {
+      await apiPost('/api/tasks/home-fixture', {
+        fixture_id: fx.fixture_id,
+        execute: false,
+        confirm: false,
+      });
+      showToast(`已启动：台面视觉归零仅规划 [${fx.fixture_id}]（不动真机）`, 'info');
+    } catch (err) {
+      showToast(err.message, 'err');
+    }
+  });
+
+  $('btn-home-fixture-exec')?.addEventListener('click', openConfirmHomeFixtureModal);
+
   // 模式与开关
   $('mode-btn-step').addEventListener('click', () => {
     state.mode = 'step';
@@ -1842,7 +2149,7 @@ function bindUIEvents() {
         candidate_id: cand.candidate_id,
         execute: false,
         confirm: false,
-        use_assembly: state.switches.use_assembly,
+        ...getAssemblyRequestPayload(),
         release_after_assembly: state.switches.release_after_assembly,
         return_to_start: state.switches.return_to_start,
         allow_nominal_urdf_tool: false,

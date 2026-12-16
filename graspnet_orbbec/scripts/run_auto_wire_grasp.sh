@@ -19,10 +19,12 @@ usage() {
   --config <yaml>           视觉配置（默认 configs/gemini305_yolo_seg.yaml）
   --binding <json>          手眼标定绑定（默认 configs/wire_handeye_00R6.json）
   --tool <json>             夹爪工具文件（默认 configs/wire_tool_piper_x_135mm_00R6.json）
-  --assembly-target <json>  固定装配目标（默认 configs/wire_assembly_fixed_20261106.json）
-  --no-assembly             不转移到固定装配点（仅抓取并抬升）
+  --assembly-target <json>  固定装配目标（Schema v1，默认 configs/wire_assembly_fixed_20261106.json）
+  --assembly-fixture <json> 视觉归零工位配置（Schema v2，与 --assembly-target / --no-assembly 互斥）
+  --slot <slot_id>          工位孔位 ID（默认 row0_col0，仅与 --assembly-fixture 同用）
+  --no-assembly             不转移到装配点（仅抓取并抬升）
   --release-after-assembly  装配到达验收后松开夹爪（不可与 --no-assembly 同用）
-  --return-to-start         装配后沿Y轴直线退刀并回到开始位置（不可与 --no-assembly 同用）
+  --return-to-start         装配后沿直线退刀（v1: base_link Y / v2: link6 -Z）并回到开始位置
   --start-pose <json>       开始位置配置文件（默认 configs/wire_start_pose.json）
   -h, --help                显示本帮助并退出
 EOF
@@ -36,6 +38,10 @@ config="configs/gemini305_yolo_seg.yaml"
 binding="configs/wire_handeye_00R6.json"
 tool_file="configs/wire_tool_piper_x_135mm_00R6.json"
 assembly_target="configs/wire_assembly_fixed_20261106.json"
+assembly_target_explicit=false
+assembly_fixture=""
+assembly_slot="row0_col0"
+assembly_slot_explicit=false
 no_assembly=false
 release_after_assembly=false
 return_to_start=false
@@ -50,7 +56,9 @@ while [[ $# -gt 0 ]]; do
     --config) config="$2"; shift 2 ;;
     --binding) binding="$2"; shift 2 ;;
     --tool) tool_file="$2"; shift 2 ;;
-    --assembly-target) assembly_target="$2"; shift 2 ;;
+    --assembly-target) assembly_target="$2"; assembly_target_explicit=true; shift 2 ;;
+    --assembly-fixture) assembly_fixture="$2"; shift 2 ;;
+    --slot) assembly_slot="$2"; assembly_slot_explicit=true; shift 2 ;;
     --no-assembly) no_assembly=true; shift ;;
     --release-after-assembly) release_after_assembly=true; shift ;;
     --return-to-start) return_to_start=true; shift ;;
@@ -62,6 +70,18 @@ done
 
 if $auto_enable && ! $execute; then
   echo "错误：--auto-enable 仅可与 --execute 同时使用" >&2
+  exit 2
+fi
+if [[ -n "$assembly_fixture" ]] && $assembly_target_explicit; then
+  echo "错误：--assembly-fixture 与 --assembly-target 互斥，不可同时指定" >&2
+  exit 2
+fi
+if [[ -n "$assembly_fixture" ]] && $no_assembly; then
+  echo "错误：--assembly-fixture 不可与 --no-assembly 同时使用" >&2
+  exit 2
+fi
+if $assembly_slot_explicit && [[ -z "$assembly_fixture" ]]; then
+  echo "错误：--slot 仅可与 --assembly-fixture 同时使用" >&2
   exit 2
 fi
 if $no_assembly && ($release_after_assembly || $return_to_start); then
@@ -143,7 +163,11 @@ moveit_args=(
   --report "$plan_report"
 )
 if ! $no_assembly; then
-  moveit_args+=(--assembly-target "$assembly_target")
+  if [[ -n "$assembly_fixture" ]]; then
+    moveit_args+=(--assembly-fixture "$assembly_fixture" --slot "$assembly_slot")
+  else
+    moveit_args+=(--assembly-target "$assembly_target")
+  fi
 fi
 if $release_after_assembly; then
   moveit_args+=(--release-after-assembly)

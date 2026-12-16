@@ -309,7 +309,12 @@ body {
 
 .col-scroll {
   overflow-y: auto;
+  overflow-x: hidden;
   padding-right: 2px;
+}
+
+.col-scroll > * {
+  flex: 0 0 auto;
 }
 
 /* ======================== 通用卡片与控件 ======================== */

@@ -13,6 +13,8 @@ camera:
   depth_format: Y16
   depth_fps: 30
   laser: true            # 采集期间开启发射器；退出恢复之前的开关状态
+  ae_reference: 0        # 共传感器 AE 基准：0=IR/Depth(兼顾深度), 1=Color
+  ir_brightness: 50      # IR AE 目标亮度（固件默认 90 在近距白板易过曝，50 兼顾零过曝与 ~90% 深度）
   min_depth_m: 0.07
   max_depth_m: 1.50
   timeout_ms: 2000

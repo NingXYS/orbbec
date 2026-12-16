@@ -142,6 +142,8 @@ class Gemini305Camera:
         self._laser_previous = None
         self._laser_property = None
         self._laser_is_int = False
+        self._exposure_info: dict = {}
+        self._exposure_restore: list[tuple[object, str, object]] = []
         self._target_distortion = bool(self.cfg.get_path("camera.target_distortion", True))
         self._last_pair: Optional[tuple[int, int]] = None
 
@@ -276,6 +278,19 @@ class Gemini305Camera:
 
             pipeline.start(config)
             self._pipeline = pipeline
+
+            from arm.gemini305_capture import apply_exposure_settings
+
+            ae_ref = self.cfg.get_path("camera.ae_reference", None)
+            ir_bright = self.cfg.get_path("camera.ir_brightness", None)
+            color_blc = self.cfg.get_path("camera.color_backlight_compensation", None)
+            self._exposure_info, self._exposure_restore = apply_exposure_settings(
+                ob,
+                self._device,
+                ae_reference=None if ae_ref is None else int(ae_ref),
+                ir_brightness=None if ir_bright is None else int(ir_bright),
+                color_blc=None if color_blc is None else int(color_blc),
+            )
 
             startup_ms = int(self.cfg.get_path("camera.startup_timeout_ms", 10000))
             self.read(timeout_ms=startup_ms)
@@ -430,6 +445,7 @@ class Gemini305Camera:
                 "device_geometry_properties": dict(self._geometry_props),
                 "profiles": dict(self._profiles),
                 "laser": dict(self._laser_info),
+                "exposure_control": dict(self._exposure_info),
                 "depth_actual_format": "Y16",
             },
         )
@@ -439,6 +455,15 @@ class Gemini305Camera:
             yield self.read()
 
     def close(self) -> None:
+        if self._device is not None and self._exposure_restore:
+            try:
+                from arm.gemini305_capture import restore_device_properties
+
+                restore_device_properties(self._device, self._exposure_restore)
+            except Exception as exc:
+                LOGGER.warning("Gemini 305 恢复曝光属性失败: %s", exc)
+        self._exposure_restore = []
+        self._exposure_info = {}
         pipeline, self._pipeline = self._pipeline, None
         if pipeline is not None:
             try:

@@ -37,7 +37,7 @@ STANDARD_STAGES: Tuple[Tuple[str, str], ...] = (
     ("assembly_entry", "装配入口"),
     ("assembly", "装配末段"),
     ("gripper_release", "松爪"),
-    ("assembly_retract", "+Y退刀"),
+    ("assembly_retract", "直线退刀"),
     ("return_start", "回起始位"),
 )
 
@@ -49,9 +49,9 @@ STAGE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("gripper_close", re.compile(r"gripper_close|闭合夹爪|command_gripper.*expect_open=False")),
     ("lift", re.compile(r"\blift\b|抬升")),
     ("assembly_entry", re.compile(r"\bassembly_entry\b|装配入口")),
-    ("assembly", re.compile(r"(?<!_)\bassembly\b(?!_entry|_retract)|装配末段")),
+    ("assembly", re.compile(r"(?<!_)\bassembly\b(?!_entry|_retract)|装配末段|装配工具系直线")),
     ("gripper_release", re.compile(r"gripper_release|松爪|expect_open=True|release_after_assembly")),
-    ("assembly_retract", re.compile(r"\bassembly_retract\b|\+Y\s*退刀|直线退刀")),
+    ("assembly_retract", re.compile(r"\bassembly_retract\b|\+Y\s*退刀|-Z\s*退刀|直线退刀|工具系退刀")),
     ("return_start", re.compile(r"\breturn_start\b|回起始位|回开始位|move_to_start_pose")),
 )
 

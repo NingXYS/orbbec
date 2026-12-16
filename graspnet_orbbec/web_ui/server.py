@@ -119,6 +119,39 @@ def _validate_assembly_target_strict(
         return False, f"固定装配目标校验未通过: {exc}"
 
 
+def _validate_assembly_fixture_strict(
+    project_root: Path,
+    fixture_path: Path,
+    slot_id: str,
+    *,
+    require_converged: bool = True,
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    """严格校验 Schema v2 工位与目标孔位；返回 (ok, error_msg, blocker_code)。"""
+    if not fixture_path.is_file():
+        return False, f"工位配置文件不存在: {fixture_path.name}", "assembly_fixture_missing"
+    try:
+        from arm.assembly_fixture import JOINT_NAMES, load_assembly_fixture, load_fixture_slot_stage
+
+        loaded = load_assembly_fixture(fixture_path, root=project_root, require_converged=False)
+        if require_converged and loaded["latest_homing"].get("status") != "converged":
+            return (
+                False,
+                f"工位 {loaded['fixture_id']} 尚未完成视觉归零收敛，请先执行【一键重定位台面】",
+                "assembly_fixture_not_homed",
+            )
+        load_fixture_slot_stage(
+            fixture_path,
+            slot_id,
+            root=project_root,
+            frame_id="base_link",
+            joints=JOINT_NAMES,
+            require_converged=require_converged,
+        )
+        return True, None, None
+    except Exception as exc:
+        return False, f"工位配置校验未通过: {exc}", "assembly_fixture_invalid"
+
+
 def create_app(
     *,
     project_root: Optional[Path] = None,
@@ -176,6 +209,86 @@ def create_app(
 
     async def api_poses(_request: Request) -> JSONResponse:
         return JSONResponse(vision.get_poses_summary())
+
+    async def api_list_fixtures(_request: Request) -> JSONResponse:
+        return JSONResponse({"items": vision.list_assembly_fixtures()})
+
+    async def api_task_home_fixture(request: Request) -> JSONResponse:
+        try:
+            body = await _read_json_body(request)
+        except ValueError as exc:
+            return _error_json(str(exc), status_code=400)
+
+        fixture_id = str(body.get("fixture_id") or "fixture_left").strip()
+        execute = bool(body.get("execute", False))
+        confirm = bool(body.get("confirm", False))
+        probe_vision_in_plan_only = bool(body.get("probe_vision_in_plan_only", False))
+
+        if execute and not confirm:
+            return _error_json(
+                "真机执行视觉归零（一键重定位台面）必须通过二次确认弹窗并传入 confirm=true",
+                status_code=400,
+                blockers=["operator_confirmation_required"],
+            )
+
+        try:
+            fixture_path = vision.resolve_fixture_path(fixture_id)
+        except PathValidationError as exc:
+            return _error_json(str(exc), status_code=400, blockers=["assembly_fixture_invalid"])
+        except FileNotFoundError as exc:
+            return _error_json(str(exc), status_code=404, blockers=["assembly_fixture_missing"])
+
+        try:
+            from arm.assembly_fixture import load_assembly_fixture
+
+            loaded = load_assembly_fixture(fixture_path, root=root, require_converged=False)
+        except Exception as exc:
+            return _error_json(f"工位配置校验失败: {exc}", status_code=400, blockers=["assembly_fixture_invalid"])
+
+        fixture_rel = str(fixture_path.relative_to(root))
+        stamp = _build_stamp()
+        report_id = f"home_fixture_{loaded['fixture_id']}_{stamp}"
+        report_rel = f"output/wire_grasp/{report_id}/report.json"
+
+        cmd = [
+            "bash",
+            str(root / "scripts" / "home_assembly_fixture.sh"),
+            "--fixture",
+            fixture_rel,
+            "--binding",
+            DEFAULT_BINDING_REL,
+            "--report",
+            report_rel,
+        ]
+        if execute:
+            cmd.append("--execute")
+        elif probe_vision_in_plan_only:
+            cmd.append("--probe-vision-in-plan-only")
+
+        try:
+            task = proc_mgr.start_task(
+                kind="home_fixture_execute" if execute else "home_fixture_plan",
+                label=(
+                    f"一键重定位台面 [{loaded['fixture_id']}]（真机归零）"
+                    if execute
+                    else f"台面视觉归零仅规划 [{loaded['fixture_id']}]"
+                ),
+                cmd=cmd,
+                active_stages=[],
+                params={
+                    "fixture_id": loaded["fixture_id"],
+                    "fixture_path": fixture_rel,
+                    "execute": execute,
+                },
+                initial_artifacts={
+                    "report_id": report_id,
+                    "report_path": report_rel,
+                },
+                poses_changed_on_success=True,
+            )
+        except TaskBusyError as exc:
+            return _error_json(str(exc), status_code=409)
+        return JSONResponse({"ok": True, "task": task}, status_code=202)
 
     async def api_driver_start(request: Request) -> JSONResponse:
         try:
@@ -582,6 +695,19 @@ def create_app(
         execute = bool(body.get("execute", False))
         confirm = bool(body.get("confirm", False))
         use_assembly = bool(body.get("use_assembly", True))
+        raw_assembly_mode = body.get("assembly_mode")
+        fixture_id = str(body.get("fixture_id") or "").strip() or None
+        slot_id = str(body.get("slot_id") or "row0_col0").strip() or "row0_col0"
+        if raw_assembly_mode is None:
+            assembly_mode = "fixture" if fixture_id else "fixed"
+        else:
+            assembly_mode = str(raw_assembly_mode).strip().lower()
+        if assembly_mode not in ("fixed", "fixture"):
+            return _error_json(
+                f"不支持的 assembly_mode: {assembly_mode!r}（仅支持 'fixed' 或 'fixture'）",
+                status_code=400,
+                blockers=["assembly_mode_invalid"],
+            )
         release_after_assembly = bool(body.get("release_after_assembly", False))
         return_to_start = bool(body.get("return_to_start", False))
         allow_nominal_urdf_tool = bool(body.get("allow_nominal_urdf_tool", False))
@@ -632,12 +758,37 @@ def create_app(
                 status_code=400,
                 blockers=["return_to_start_requires_assembly_target"],
             )
+        fixture_rel: Optional[str] = None
         if use_assembly:
-            ok_asm, asm_err = _validate_assembly_target_strict(
-                root, DEFAULT_ASSEMBLY_TARGET_REL, require_final_approach=return_to_start
-            )
-            if not ok_asm:
-                return _error_json(asm_err or "固定装配目标不可用", status_code=400, blockers=["assembly_target_invalid"])
+            if assembly_mode == "fixture":
+                if not fixture_id:
+                    return _error_json(
+                        "视觉归零工位模式必须指定 fixture_id",
+                        status_code=400,
+                        blockers=["assembly_fixture_missing"],
+                    )
+                try:
+                    fixture_path = vision.resolve_fixture_path(fixture_id)
+                except PathValidationError as exc:
+                    return _error_json(str(exc), status_code=400, blockers=["assembly_fixture_invalid"])
+                except FileNotFoundError as exc:
+                    return _error_json(str(exc), status_code=404, blockers=["assembly_fixture_missing"])
+                ok_fix, fix_err, fix_blocker = _validate_assembly_fixture_strict(
+                    root, fixture_path, slot_id, require_converged=True
+                )
+                if not ok_fix:
+                    return _error_json(
+                        fix_err or "工位配置不可用",
+                        status_code=400,
+                        blockers=[fix_blocker or "assembly_fixture_invalid"],
+                    )
+                fixture_rel = str(fixture_path.relative_to(root))
+            else:
+                ok_asm, asm_err = _validate_assembly_target_strict(
+                    root, DEFAULT_ASSEMBLY_TARGET_REL, require_final_approach=return_to_start
+                )
+                if not ok_asm:
+                    return _error_json(asm_err or "固定装配目标不可用", status_code=400, blockers=["assembly_target_invalid"])
         if return_to_start:
             ok_sp, sp_err = _validate_start_pose_strict(root, DEFAULT_START_POSE_REL)
             if not ok_sp:
@@ -662,7 +813,10 @@ def create_app(
         ]
         active_stages = ["pregrasp", "grasp", "gripper_close", "lift"]
         if use_assembly:
-            cmd.extend(["--assembly-target", DEFAULT_ASSEMBLY_TARGET_REL])
+            if assembly_mode == "fixture" and fixture_rel:
+                cmd.extend(["--assembly-fixture", fixture_rel, "--slot", slot_id])
+            else:
+                cmd.extend(["--assembly-target", DEFAULT_ASSEMBLY_TARGET_REL])
             active_stages.extend(["assembly_entry", "assembly"])
         if release_after_assembly:
             cmd.append("--release-after-assembly")
@@ -686,6 +840,9 @@ def create_app(
                     "candidate_id": candidate_id,
                     "execute": execute,
                     "use_assembly": use_assembly,
+                    "assembly_mode": assembly_mode if use_assembly else "none",
+                    "fixture_id": fixture_id if (use_assembly and assembly_mode == "fixture") else None,
+                    "slot_id": slot_id if (use_assembly and assembly_mode == "fixture") else None,
                     "release_after_assembly": release_after_assembly,
                     "return_to_start": return_to_start,
                 },
@@ -712,6 +869,19 @@ def create_app(
         auto_enable = bool(body.get("auto_enable", False))
         confirm = bool(body.get("confirm", False))
         use_assembly = bool(body.get("use_assembly", True))
+        raw_assembly_mode = body.get("assembly_mode")
+        fixture_id = str(body.get("fixture_id") or "").strip() or None
+        slot_id = str(body.get("slot_id") or "row0_col0").strip() or "row0_col0"
+        if raw_assembly_mode is None:
+            assembly_mode = "fixture" if fixture_id else "fixed"
+        else:
+            assembly_mode = str(raw_assembly_mode).strip().lower()
+        if assembly_mode not in ("fixed", "fixture"):
+            return _error_json(
+                f"不支持的 assembly_mode: {assembly_mode!r}（仅支持 'fixed' 或 'fixture'）",
+                status_code=400,
+                blockers=["assembly_mode_invalid"],
+            )
         release_after_assembly = bool(body.get("release_after_assembly", False))
         return_to_start = bool(body.get("return_to_start", False))
 
@@ -739,12 +909,37 @@ def create_app(
                 status_code=400,
                 blockers=["return_to_start_requires_assembly_target"],
             )
+        fixture_rel: Optional[str] = None
         if use_assembly:
-            ok_asm, asm_err = _validate_assembly_target_strict(
-                root, DEFAULT_ASSEMBLY_TARGET_REL, require_final_approach=return_to_start
-            )
-            if not ok_asm:
-                return _error_json(asm_err or "固定装配目标不可用", status_code=400, blockers=["assembly_target_invalid"])
+            if assembly_mode == "fixture":
+                if not fixture_id:
+                    return _error_json(
+                        "视觉归零工位模式必须指定 fixture_id",
+                        status_code=400,
+                        blockers=["assembly_fixture_missing"],
+                    )
+                try:
+                    fixture_path = vision.resolve_fixture_path(fixture_id)
+                except PathValidationError as exc:
+                    return _error_json(str(exc), status_code=400, blockers=["assembly_fixture_invalid"])
+                except FileNotFoundError as exc:
+                    return _error_json(str(exc), status_code=404, blockers=["assembly_fixture_missing"])
+                ok_fix, fix_err, fix_blocker = _validate_assembly_fixture_strict(
+                    root, fixture_path, slot_id, require_converged=True
+                )
+                if not ok_fix:
+                    return _error_json(
+                        fix_err or "工位配置不可用",
+                        status_code=400,
+                        blockers=[fix_blocker or "assembly_fixture_invalid"],
+                    )
+                fixture_rel = str(fixture_path.relative_to(root))
+            else:
+                ok_asm, asm_err = _validate_assembly_target_strict(
+                    root, DEFAULT_ASSEMBLY_TARGET_REL, require_final_approach=return_to_start
+                )
+                if not ok_asm:
+                    return _error_json(asm_err or "固定装配目标不可用", status_code=400, blockers=["assembly_target_invalid"])
         if return_to_start:
             ok_sp, sp_err = _validate_start_pose_strict(root, DEFAULT_START_POSE_REL)
             if not ok_sp:
@@ -771,7 +966,10 @@ def create_app(
         if candidate_id:
             cmd.extend(["--candidate-id", str(candidate_id).strip()])
         if use_assembly:
-            cmd.extend(["--assembly-target", DEFAULT_ASSEMBLY_TARGET_REL])
+            if assembly_mode == "fixture" and fixture_rel:
+                cmd.extend(["--assembly-fixture", fixture_rel, "--slot", slot_id])
+            else:
+                cmd.extend(["--assembly-target", DEFAULT_ASSEMBLY_TARGET_REL])
             active_stages.extend(["assembly_entry", "assembly"])
         else:
             cmd.append("--no-assembly")
@@ -798,6 +996,9 @@ def create_app(
                     "execute": execute,
                     "auto_enable": auto_enable,
                     "use_assembly": use_assembly,
+                    "assembly_mode": assembly_mode if use_assembly else "none",
+                    "fixture_id": fixture_id if (use_assembly and assembly_mode == "fixture") else None,
+                    "slot_id": slot_id if (use_assembly and assembly_mode == "fixture") else None,
                     "release_after_assembly": release_after_assembly,
                     "return_to_start": return_to_start,
                 },
@@ -848,6 +1049,7 @@ def create_app(
         Route("/", index_page, methods=["GET"]),
         Route("/api/status", api_status, methods=["GET"]),
         Route("/api/poses", api_poses, methods=["GET"]),
+        Route("/api/fixtures", api_list_fixtures, methods=["GET"]),
         Route("/api/events", api_events, methods=["GET"]),
         Route("/api/driver/start", api_driver_start, methods=["POST"]),
         Route("/api/driver/stop", api_driver_stop, methods=["POST"]),
@@ -885,6 +1087,7 @@ def create_app(
         Route("/api/tasks/record-start-pose", api_task_record_start_pose, methods=["POST"]),
         Route("/api/tasks/record-assembly-target", api_task_record_assembly_target, methods=["POST"]),
         Route("/api/tasks/move-to-start", api_task_move_to_start, methods=["POST"]),
+        Route("/api/tasks/home-fixture", api_task_home_fixture, methods=["POST"]),
         Route("/api/tasks/moveit-grasp", api_task_moveit_grasp, methods=["POST"]),
         Route("/api/tasks/auto-grasp", api_task_auto_grasp, methods=["POST"]),
         Route("/api/logs/clear", api_logs_clear, methods=["POST"]),
