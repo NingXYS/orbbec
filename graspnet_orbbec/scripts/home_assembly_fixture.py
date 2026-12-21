@@ -5,8 +5,9 @@
 - 本脚本运行于干净的系统 /usr/bin/python3 + ROS 2 Humble 环境；
 - 所有 OpenCV 4.10 ChArUco 检测与 PnP 通过子进程调用 .conda/bin/python scripts/charuco_detect_cli.py，
   与 ROS 2 环境硬隔离；
-- 遵守 Fail-Closed：单步上限 80 mm / 15°、锚定 IK 防翻肘跳变 <= 35°、最大 8 步、连续 2 步像素误差不降
-  或 MoveIt 规划失败时立即中止，绝不覆盖原有 latest_homing。
+- 遵守 Fail-Closed：单步硬上限 80 mm / 15°、单步平滑限幅 25 mm / 6°、锚定 IK 防翻肘跳变 <= 35°、
+  笛卡尔直线低速步进（<= 30 mm/s）、最大 12 步、连续 2 步像素误差不降或 MoveIt 规划失败时立即中止，
+  绝不覆盖原有 latest_homing。
 """
 
 from __future__ import annotations
@@ -38,9 +39,11 @@ from arm.assembly_fixture import (
     JOINT_NAMES,
     compute_slot_goal_transform,
     load_assembly_fixture,
+    plan_safe_joint_transit_waypoint,
     transform_to_pose,
     update_fixture_homing_atomic,
     validate_anchor_ik_solution,
+    validate_urdf_joint_limits,
 )
 from arm.charuco_homing import (
     HomingGateConfig,
@@ -105,18 +108,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_CONVERGED_MAX_PX,
         help=f'收敛最大像素误差阈值（默认 {DEFAULT_CONVERGED_MAX_PX:.2f} px，安全硬顶 {HARD_MAX_CONVERGED_MAX_PX:.2f} px）',
     )
-    p.add_argument('--max-iterations', type=int, default=10, help='最大迭代步数（默认 10）')
-    p.add_argument('--max-step-mm', type=float, default=80.0, help='单步平移安全上限 mm（默认 80）')
-    p.add_argument('--max-step-deg', type=float, default=15.0, help='单步旋转安全上限 deg（默认 15）')
-    p.add_argument('--settle-s', type=float, default=0.80, help='到位稳态后再采图的静置等待秒数（默认 0.80）')
+    p.add_argument('--max-iterations', type=int, default=12, help='最大迭代步数（默认 12）')
+    p.add_argument('--max-step-mm', type=float, default=80.0, help='单步平移安全硬上限 mm（超限立即中止，默认 80）')
+    p.add_argument('--max-step-deg', type=float, default=15.0, help='单步旋转安全硬上限 deg（超限立即中止，默认 15）')
+    p.add_argument('--step-clamp-mm', type=float, default=25.0, help='单步平移平滑限幅 mm（0 禁用，默认 25.0）')
+    p.add_argument('--step-clamp-deg', type=float, default=6.0, help='单步旋转平滑限幅 deg（0 禁用，默认 6.0）')
+    p.add_argument('--cartesian-speed-mm-s', type=float, default=30.0, help='视觉归零单步笛卡尔直线限速 mm/s（默认 30.0）')
+    p.add_argument('--settle-s', type=float, default=1.00, help='到位稳态后再采图的静置等待秒数（默认 1.00）')
     p.add_argument(
         '--max-jitter-px',
         type=float,
         default=0.60,
-        help='单次 5 帧采图抖动阈值 px；超限时自动多静置一次重采（默认 0.60，设为 0 禁用）',
+        help='单次 5 帧采图抖动阈值 px；超限时自动追加静置重采（默认 0.60，设为 0 禁用）',
     )
+    p.add_argument('--max-settle-retries', type=int, default=3, help='余震抖动超限时的最大追加静置重采次数（默认 3）')
     p.add_argument('--no-search-grid', action='store_true', help='禁用超视野 3x3 平面微搜寻')
-    p.add_argument('--search-step-mm', type=float, default=60.0, help='3x3 搜寻网格步长 mm（默认 60）')
+    p.add_argument('--search-step-mm', type=float, default=35.0, help='3x3 搜寻网格步长 mm（默认 35）')
     p.add_argument('--no-daemon', action='store_true', help='传递给视觉子进程：禁用 camera_daemon')
     p.add_argument('--probe-vision-in-plan-only', action='store_true',
                    help='在 --plan-only 模式下同时做一次只读相机检测并试算首步规划')
@@ -258,6 +265,10 @@ def _move_to_joint_stage(
     stage: Dict[str, Any],
     report: Dict[str, Any],
     recheck_fixture: Callable[[], None],
+    *,
+    start_positions: Optional[Sequence[float]] = None,
+    start_is_diff: bool = True,
+    settle: bool = True,
 ) -> Dict[str, Any]:
     """通过 MoveIt 规划或执行一个关节目标阶段，并在真机执行时做严格稳态验收。"""
     execute = bool(args.execute)
@@ -268,12 +279,15 @@ def _move_to_joint_stage(
             refresh()
         node._require_safe_diagnostics()
         node._motion_audit.attempt(stage['name'])
-    result = node.plan_or_execute(stage['name'], stage, not execute)
+    if start_positions is not None:
+        result = node.plan_or_execute(stage['name'], stage, not execute, start_positions, start_is_diff)
+    else:
+        result = node.plan_or_execute(stage['name'], stage, not execute)
     report['motion_results'].append(result)
     if execute:
         arrival = node.wait_homing_arrival(stage)
         report['arrivals'].append({'stage': stage['name'], **arrival})
-        if float(args.settle_s) > 0:
+        if settle and float(args.settle_s) > 0:
             spin_sleep = getattr(node, 'spin_sleep', None)
             if callable(spin_sleep):
                 spin_sleep(float(args.settle_s))
@@ -298,7 +312,7 @@ def _solve_and_move_pose(
     recheck_fixture: Callable[[], None],
     max_joint_jump_deg: float = HOMING_MAX_STEP_JOINT_JUMP_DEG,
 ) -> Dict[str, Any]:
-    """锚定当前构型求解 IK -> 防翻肘/URDF 限位/FK 校验 -> MoveIt 规划或执行。"""
+    """锚定当前构型做 IK 防翻肘预检 -> 优先走经校验的低速笛卡尔直线规划/执行（离线桩回退关节步进）。"""
     target_mat = rigid_transform(target_T, f'{name}目标法兰')
     pose_dict = transform_to_pose(target_mat, f'{name}目标位姿')
     ok, code, q_sol = node.compute_seeded_ik(pose_dict, list(seed_joints))
@@ -315,6 +329,56 @@ def _solve_and_move_pose(
         expected_flange=target_mat,
         label=f'视觉归零({name})',
     )
+
+    cart_fn = getattr(node, 'plan_and_execute_cartesian_line', None)
+    if callable(cart_fn):
+        execute = bool(args.execute)
+        if execute:
+            recheck_fixture()
+            refresh = getattr(node, 'refresh_feedback', None)
+            if callable(refresh):
+                refresh()
+            node._require_safe_diagnostics()
+            node._motion_audit.attempt(name)
+        max_speed_m_s = float(getattr(args, 'cartesian_speed_mm_s', 30.0)) * 0.001
+        cart_res = cart_fn(
+            name,
+            list(seed_joints),
+            target_mat,
+            plan_only=not execute,
+            urdf_text=urdf_text,
+            max_speed_m_s=max_speed_m_s,
+            max_joint_jump_deg=max_joint_jump_deg,
+            label=f'视觉归零({name})',
+        )
+        report['motion_results'].append(cart_res)
+        final_q = list(cart_res['final_joint_positions'])
+        final_T = rigid_transform(cart_res['final_T_base_flange'], f'{name}笛卡尔终点')
+        stage = {
+            'name': name,
+            'kind': 'cartesian_line',
+            'joint_names': list(args.joints),
+            'joint_positions_rad': final_q,
+            'T_base_flange': final_T.tolist(),
+            'pose': transform_to_pose(final_T, name),
+            'joint_goal_tolerance_rad': 0.001,
+        }
+        if execute:
+            arrival = node.wait_homing_arrival(stage)
+            report['arrivals'].append({'stage': name, **arrival})
+            if float(args.settle_s) > 0:
+                spin_sleep = getattr(node, 'spin_sleep', None)
+                if callable(spin_sleep):
+                    spin_sleep(float(args.settle_s))
+                else:
+                    time.sleep(float(args.settle_s))
+        else:
+            arrival = {
+                'actual_joint_positions_rad': final_q,
+                'actual_T_base_flange': final_T.tolist(),
+            }
+        return {'stage': stage, 'ik_check': cart_res.get('ik_check', ik_check), 'arrival': arrival}
+
     stage = {
         'name': name,
         'kind': 'joint',
@@ -361,8 +425,60 @@ def run_visual_homing(
     if args.execute:
         report['feedback_checks']['control_gate'] = node.require_control_gate_ready()
 
-    # 1. 飞至（或仅规划至）名义拍照位 T_photo0
-    arrival0 = _move_to_joint_stage(node, args, photo_stage, report, recheck_fixture)
+    step_clamp_mm = float(getattr(args, 'step_clamp_mm', 25.0))
+    step_clamp_deg = float(getattr(args, 'step_clamp_deg', 6.0))
+    step_clamp_trans_m = (step_clamp_mm * 0.001) if step_clamp_mm > 0.0 else None
+    step_clamp_rot_deg = step_clamp_deg if step_clamp_deg > 0.0 else None
+
+    # 1. 若当前构型与拍照位之间跨越较大 J1 且存在明显伸展/收拢差，先走两段式柱面安全过渡点
+    photo_start_positions: Optional[List[float]] = None
+    photo_start_is_diff = True
+    joints_map = getattr(node, '_joint_positions', None) or {}
+    if all(j in joints_map for j in args.joints):
+        q_init = [float(joints_map[j]) for j in args.joints]
+        T_init = node.compute_fk_matrix(list(args.joints), q_init)
+        transit = plan_safe_joint_transit_waypoint(
+            q_init,
+            photo_stage['joint_positions_rad'],
+            T_curr=T_init,
+            T_goal=T_photo0,
+        )
+        if transit is not None:
+            q_mid = list(transit['joint_positions_rad'])
+            validate_urdf_joint_limits(urdf_text, args.joints, q_mid, label='拍照位安全过渡点')
+            T_mid = node.compute_fk_matrix(list(args.joints), q_mid)
+            transit_stage = {
+                'name': 'homing_photo0_transit',
+                'kind': 'joint',
+                'target_id': f"{fixture['fixture_id']}:photo0_transit",
+                'joint_names': list(args.joints),
+                'joint_positions_rad': q_mid,
+                'T_base_flange': T_mid.tolist(),
+                'pose': transform_to_pose(T_mid, 'homing_photo0_transit'),
+                'joint_goal_tolerance_rad': 0.002,
+            }
+            report['feedback_checks']['photo0_safe_transit'] = {
+                **transit,
+                'stage_name': 'homing_photo0_transit',
+                'T_base_flange': T_mid.tolist(),
+            }
+            transit_arrival = _move_to_joint_stage(
+                node, args, transit_stage, report, recheck_fixture, settle=False
+            )
+            if not args.execute:
+                photo_start_positions = list(transit_arrival['actual_joint_positions_rad'])
+                photo_start_is_diff = False
+
+    # 飞至（或仅规划至）名义拍照位 T_photo0
+    arrival0 = _move_to_joint_stage(
+        node,
+        args,
+        photo_stage,
+        report,
+        recheck_fixture,
+        start_positions=photo_start_positions,
+        start_is_diff=photo_start_is_diff,
+    )
     q_curr = list(arrival0['actual_joint_positions_rad'])
     T_curr = rigid_transform(arrival0['actual_T_base_flange'], 'T_curr')
 
@@ -379,6 +495,8 @@ def run_visual_homing(
                     max_iterations=args.max_iterations,
                     max_step_translation_m=args.max_step_mm * 0.001,
                     max_step_rotation_deg=args.max_step_deg,
+                    step_clamp_translation_m=step_clamp_trans_m,
+                    step_clamp_rotation_deg=step_clamp_rot_deg,
                 )
                 sess = HomingSession(
                     T_base_flange_photo0=T_photo0,
@@ -400,6 +518,7 @@ def run_visual_homing(
                     'max_corner_error_px': decision.get('max_corner_error_px'),
                     'step_translation_m': decision.get('step_translation_m'),
                     'step_rotation_deg': decision.get('step_rotation_deg'),
+                    'step_clamped': bool(decision.get('step_clamped', False)),
                 }
                 if decision['action'] == 'move':
                     _solve_and_move_pose(
@@ -417,12 +536,25 @@ def run_visual_homing(
 
     # 2. --execute 模式：检测标定片；若不在视野内，执行 3x3 平面微搜寻
     max_jitter_px = float(getattr(args, 'max_jitter_px', 0.60))
+    max_settle_retries = max(0, int(getattr(args, 'max_settle_retries', 3)))
+
+    def _needs_resettle(res: Dict[str, Any]) -> bool:
+        if res.get('jitter_exceeded'):
+            return True
+        jitter = res.get('max_jitter_px')
+        return bool(
+            res.get('ok')
+            and max_jitter_px > 0.0
+            and jitter is not None
+            and float(jitter) > max_jitter_px
+        )
 
     def _probe_settled(tag: str, *, extra_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         result = vision_probe(tag)
         entry = {
             'tag': tag,
             'ok': result.get('ok'),
+            'jitter_exceeded': bool(result.get('jitter_exceeded', False)),
             'corner_count': result.get('corner_count', 0),
             'max_jitter_px': result.get('max_jitter_px'),
             'reason': result.get('reason'),
@@ -430,16 +562,22 @@ def run_visual_homing(
         if extra_meta:
             entry.update(extra_meta)
         report['vision_steps'].append(entry)
-        jitter = result.get('max_jitter_px')
-        if (
-            result.get('ok')
-            and max_jitter_px > 0.0
-            and jitter is not None
-            and float(jitter) > max_jitter_px
-        ):
-            retry_wait = max(float(args.settle_s), 0.8)
+
+        best_ok: Optional[Dict[str, Any]] = result if result.get('ok') else None
+        best_jitter = (
+            float(result['max_jitter_px'])
+            if (best_ok is not None and result.get('max_jitter_px') is not None)
+            else float('inf')
+        )
+
+        attempt = 0
+        while _needs_resettle(result) and attempt < max_settle_retries:
+            attempt += 1
+            cur_jitter = result.get('max_jitter_px')
+            retry_wait = max(float(args.settle_s), 1.0)
+            jitter_desc = f'{float(cur_jitter):.3f} px' if cur_jitter is not None else '超限'
             print(
-                f'  [{tag}] 检测到停稳余震 jitter={float(jitter):.3f} px > {max_jitter_px:.2f} px，'
+                f'  [{tag}] 检测到停稳余震 jitter={jitter_desc}（第 {attempt}/{max_settle_retries} 次），'
                 f'追加静置 {retry_wait:.2f} s 后重采...',
                 flush=True,
             )
@@ -449,23 +587,36 @@ def run_visual_homing(
                     spin_sleep(retry_wait)
                 else:
                     time.sleep(retry_wait)
-            retry_tag = f'{tag}_resettled'
+            retry_tag = f'{tag}_resettled' if attempt == 1 else f'{tag}_resettled_{attempt}'
             retry_res = vision_probe(retry_tag)
             retry_entry = {
                 'tag': retry_tag,
                 'ok': retry_res.get('ok'),
+                'jitter_exceeded': bool(retry_res.get('jitter_exceeded', False)),
                 'corner_count': retry_res.get('corner_count', 0),
                 'max_jitter_px': retry_res.get('max_jitter_px'),
                 'reason': retry_res.get('reason'),
                 'resettled_from': tag,
+                'retry_attempt': attempt,
             }
             if extra_meta:
                 retry_entry.update(extra_meta)
             report['vision_steps'].append(retry_entry)
+            result = retry_res
             if retry_res.get('ok'):
-                retry_jitter = retry_res.get('max_jitter_px')
-                if retry_jitter is None or float(retry_jitter) <= float(jitter):
-                    return retry_res
+                r_jitter = retry_res.get('max_jitter_px')
+                r_val = float(r_jitter) if r_jitter is not None else 0.0
+                if best_ok is None or r_val <= best_jitter:
+                    best_ok = retry_res
+                    best_jitter = r_val
+
+        if best_ok is not None:
+            return best_ok
+        if result.get('jitter_exceeded'):
+            raise RuntimeError(
+                f'[{tag}] 标定板在视野内但连续 {max_settle_retries} 次追加静置重采后角点抖动仍超限'
+                f'（{result.get("reason")}），已 Fail-Closed 中止（不进入网格搜寻，原配置未被修改）。'
+            )
         return result
 
     probe = _probe_settled('iter_00_photo0')
@@ -525,6 +676,8 @@ def run_visual_homing(
         min_common_corners=6,
         max_step_translation_m=float(args.max_step_mm) * 0.001,
         max_step_rotation_deg=float(args.max_step_deg),
+        step_clamp_translation_m=step_clamp_trans_m,
+        step_clamp_rotation_deg=step_clamp_rot_deg,
         max_iterations=int(args.max_iterations),
         max_non_decreasing_steps=2,
     )
@@ -550,6 +703,7 @@ def run_visual_homing(
             'max_corner_error_px': decision.get('max_corner_error_px'),
             'step_translation_m': decision.get('step_translation_m'),
             'step_rotation_deg': decision.get('step_rotation_deg'),
+            'step_clamped': bool(decision.get('step_clamped', False)),
             'reason': decision.get('reason'),
         }
         report['homing_iterations'].append(step_log)
@@ -621,10 +775,11 @@ def run_visual_homing(
 
         # action == 'move'
         step_name = f"homing_step_{decision['iterations']:02d}"
+        clamp_tag = ' (已限幅)' if decision.get('step_clamped') else ''
         print(
             f"  [{step_name}] mean={decision['mean_corner_error_px']:.3f} px, "
             f"max={decision['max_corner_error_px']:.3f} px -> "
-            f"step={decision['step_translation_m']*1000:.2f} mm / {decision['step_rotation_deg']:.2f}°",
+            f"step={decision['step_translation_m']*1000:.2f} mm / {decision['step_rotation_deg']:.2f}°{clamp_tag}",
             flush=True,
         )
         moved = _solve_and_move_pose(
@@ -776,8 +931,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     from rclpy.signals import SignalHandlerOptions
 
     stamp = datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d_%H%M%S_%f')
-    work_dir = ROOT / 'output/wire_grasp' / f"home_fixture_{fixture['fixture_id']}_{stamp}"
-    report_path = args.report or (work_dir / 'report.json')
+    if args.report is not None:
+        report_path = args.report
+        work_dir = report_path.parent
+    else:
+        work_dir = ROOT / 'output/wire_grasp' / f"home_fixture_{fixture['fixture_id']}_{stamp}"
+        report_path = work_dir / 'report.json'
 
     rclpy.init(signal_handler_options=SignalHandlerOptions.SIGTERM)
     node = _create_ros_homing_node(args, spec)

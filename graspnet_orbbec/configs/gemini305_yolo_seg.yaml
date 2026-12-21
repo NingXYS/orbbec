@@ -50,7 +50,7 @@ wire:
   inset_px: 12
   grasp_policy:
     offset_mm: 18
-    along_wire_compensation_mm: -6.5  # 沿线定向补偿（负值朝上/端子方向，抵消当前手眼标定沿线偏下约6.5mm；重标手眼后改回0.0）
+    along_wire_compensation_mm: 0.0   # 沿线定向补偿（mm，负值朝上/端子方向；重标手眼后已归零取消）
     gripper_width_along_wire_mm: 25.0 # 当前抓取下探深度下实测夹爪中心处沿线宽度25mm（半宽12.5mm）
     tip_below_wire_mm: 6.0            # 当前抓取下探深度下实测线束外轮廓到夹爪尖端距离6mm（135mm工具深度）
     depth_strategy:

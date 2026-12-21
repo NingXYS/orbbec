@@ -117,11 +117,26 @@ def _try_recognize_via_daemon(args):
 def main():
     args = parser().parse_args()
     if args.command == 'recognize':
+        import time as _time
+        t_cli0 = _time.perf_counter()
         reply = _try_recognize_via_daemon(args)
         if reply is not None:
             if not reply.get('ok'):
                 raise ValueError(reply.get('error') or '常驻 YOLO 守护识别失败')
             print(f'已保存：{reply["saved"]}')
+            ts = reply.get('timing_s') or {}
+            if ts:
+                cli_ms = (_time.perf_counter() - t_cli0) * 1000.0
+                print(
+                    f'[耗时] 识别总计 {cli_ms:.0f}ms '
+                    f'(守护内 {ts.get("total_s", 0)*1000:.0f}ms: '
+                    f'桥接初始化 {ts.get("bridge_init_s", 0)*1000:.0f}ms + '
+                    f'视觉推理 {ts.get("recognize_s", 0)*1000:.0f}ms + '
+                    f'3D定位 {ts.get("bridge_s", 0)*1000:.0f}ms + '
+                    f'同步落盘 {ts.get("save_s", 0)*1000:.0f}ms)',
+                    file=sys.stderr,
+                    flush=True,
+                )
             if args.quiet:
                 print(json.dumps({'ready_plans': reply['ready_plans']}, ensure_ascii=False, indent=2))
             else:
@@ -216,7 +231,8 @@ def main():
                               support_relation_confirmed=args.support_relation_confirmed,
                               installation_confirmed=args.same_installation_confirmed, tool_file=args.tool,
                               base_z_offset_m=args.base_z_offset_mm/1000,
-                              fixed_plane_file=args.fixed_plane)
+                              fixed_plane_file=args.fixed_plane,
+                              defer_depth_plane=(args.command == 'recognize'))
     cfg_path = args.config
     if cfg_path is None and isinstance(getattr(bundle, 'settings', None), dict):
         rel_cfg = bundle.settings.get('config_file')
@@ -239,7 +255,7 @@ def main():
             confirm_body_boundary(result, point, cfg)
         bridge.apply(result, cfg)
         out = args.out or ROOT/'output/wire_grasp'/datetime.now().strftime('recognition_%Y%m%d_%H%M%S_%f')
-        saved = save_result(result, out)
+        saved = save_result(result, out, source_rgb_path=bridge.snapshot/'capture/rgb.png')
         print(f'已保存：{saved}')
         if args.quiet:
             ready = [

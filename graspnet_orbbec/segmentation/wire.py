@@ -684,22 +684,45 @@ def draw_result(result: WireResult) -> np.ndarray:
     return vis
 
 
-def save_result(result: WireResult, out: str | Path) -> Path:
+def save_result(
+    result: WireResult,
+    out: str | Path,
+    *,
+    source_rgb_path: str | Path | None = None,
+) -> Path:
+    import os
+
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
+    png_params = [cv2.IMWRITE_PNG_COMPRESSION, 1]
     for instance in result.instances:
-        if not cv2.imwrite(str(out/f'instance_{instance.instance_id}.png'), instance.mask.astype(np.uint8)*255):
+        if not cv2.imwrite(str(out/f'instance_{instance.instance_id}.png'), instance.mask.astype(np.uint8)*255, png_params):
             raise OSError('独立实例掩码保存失败')
     for index, mask in enumerate(result.source_masks):
-        if not cv2.imwrite(str(out/f'source_mask_S{index+1:03d}.png'), mask.astype(np.uint8)*255):
+        if not cv2.imwrite(str(out/f'source_mask_S{index+1:03d}.png'), mask.astype(np.uint8)*255, png_params):
             raise OSError('独立SAM来源掩码保存失败')
-    for name, img in (("color.png", result.image_bgr), ("mask.png", result.mask.astype(np.uint8) * 255),
+
+    color_out = out / "color.png"
+    linked_color = False
+    if source_rgb_path is not None:
+        src_rgb = Path(source_rgb_path)
+        if src_rgb.is_file():
+            try:
+                os.link(str(src_rgb), str(color_out))
+                linked_color = True
+            except OSError:
+                linked_color = False
+    if not linked_color:
+        if not cv2.imwrite(str(color_out), result.image_bgr, png_params):
+            raise OSError("图像保存失败：color.png")
+
+    for name, img in (("mask.png", result.mask.astype(np.uint8) * 255),
                       ("skeleton.png", result.skeleton.astype(np.uint8) * 255), ("overlay.png", draw_result(result)),
                       *[(f"end_region_{c['id']}.png", region.astype(np.uint8) * 255)
                         for c, region in zip(result.candidates, result.end_regions)],
                       *[(d['mask_file'], mask.astype(np.uint8) * 255)
                         for d, mask in zip(result.terminal_detections, result.terminal_masks)]):
-        if not cv2.imwrite(str(out / name), img):
+        if not cv2.imwrite(str(out / name), img, png_params):
             raise OSError(f"图像保存失败：{name}")
     (out / "recognition.json").write_text(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     return out

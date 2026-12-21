@@ -566,6 +566,9 @@ class ProcessManager:
         yolo_env = build_clean_subprocess_env(strip_conda=False)
         yolo_env["PYTHONNOUSERSITE"] = "1"
         yolo_env["PYTHONPATH"] = str(self.project_root)
+        yolo_env["OPENBLAS_NUM_THREADS"] = "1"
+        yolo_env["OMP_NUM_THREADS"] = "1"
+        yolo_env["MKL_NUM_THREADS"] = "1"
         torch_lib = str(self.project_root / ".conda" / "lib" / "python3.10" / "site-packages" / "torch" / "lib")
         prev_ld = yolo_env.get("LD_LIBRARY_PATH", "")
         yolo_env["LD_LIBRARY_PATH"] = f"{torch_lib}:{prev_ld}" if prev_ld else torch_lib
@@ -657,6 +660,34 @@ class ProcessManager:
             except Exception as exc:
                 self.append_log("system", f"解析标定绑定启动视觉守护失败: {exc}")
 
+        if self._enable_ros_bridge:
+            moveit_sock = daemon_ipc.sock_path("ORBBEC_MOVEIT_DAEMON_SOCK", daemon_ipc.MOVEIT_SOCK)
+            expected_moveit_fp = daemon_ipc.moveit_code_fingerprint(self.project_root)
+            try:
+                hm = daemon_ipc.request(moveit_sock, {"cmd": "health"}, connect_timeout=0.2, timeout=1.0)
+                if hm.get("ok") and not hm.get("busy") and hm.get("code_fingerprint") != expected_moveit_fp:
+                    self.append_log("system", "检测到旧版 moveit_daemon 代码指纹过期，正在自动重启...")
+                    try:
+                        daemon_ipc.request(moveit_sock, {"cmd": "shutdown"}, connect_timeout=0.2, timeout=1.0)
+                    except OSError:
+                        pass
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        if not daemon_ipc.healthy(moveit_sock):
+                            break
+                        time.sleep(0.1)
+                    self._vision_daemon_procs.pop("moveit_daemon", None)
+            except (OSError, ValueError):
+                pass
+            moveit_launcher = self.project_root / "scripts" / "run_moveit_daemon.sh"
+            if moveit_launcher.is_file() and Path("/opt/ros/humble/setup.bash").is_file():
+                _spawn(
+                    "moveit_daemon",
+                    moveit_sock,
+                    ["bash", str(moveit_launcher), "--socket", moveit_sock],
+                    clean_env,
+                )
+
     def _stop_vision_daemons(self) -> None:
         from common import daemon_ipc
 
@@ -664,6 +695,7 @@ class ProcessManager:
             "yolo_daemon": daemon_ipc.sock_path("ORBBEC_YOLO_DAEMON_SOCK", daemon_ipc.YOLO_SOCK),
             "camera_daemon": daemon_ipc.sock_path("ORBBEC_CAMERA_DAEMON_SOCK", daemon_ipc.CAMERA_SOCK),
             "can_feedback_daemon": daemon_ipc.sock_path("ORBBEC_CAN_DAEMON_SOCK", daemon_ipc.CAN_SOCK),
+            "moveit_daemon": daemon_ipc.sock_path("ORBBEC_MOVEIT_DAEMON_SOCK", daemon_ipc.MOVEIT_SOCK),
         }
         for name, proc in list(self._vision_daemon_procs.items()):
             sock = sock_map.get(name)
@@ -683,6 +715,7 @@ class ProcessManager:
             "yolo_daemon": daemon_ipc.healthy(daemon_ipc.sock_path("ORBBEC_YOLO_DAEMON_SOCK", daemon_ipc.YOLO_SOCK)),
             "camera_daemon": daemon_ipc.healthy(daemon_ipc.sock_path("ORBBEC_CAMERA_DAEMON_SOCK", daemon_ipc.CAMERA_SOCK)),
             "can_feedback_daemon": daemon_ipc.healthy(daemon_ipc.sock_path("ORBBEC_CAN_DAEMON_SOCK", daemon_ipc.CAN_SOCK)),
+            "moveit_daemon": daemon_ipc.healthy(daemon_ipc.sock_path("ORBBEC_MOVEIT_DAEMON_SOCK", daemon_ipc.MOVEIT_SOCK)),
         }
 
     # ── Logging ──────────────────────────────────────────────────────────
@@ -1108,8 +1141,18 @@ class ProcessManager:
             "message": str(res.get("message", "")),
         }
 
+    def _cancel_moveit_daemon_if_running(self) -> None:
+        from common import daemon_ipc
+
+        sock = daemon_ipc.sock_path("ORBBEC_MOVEIT_DAEMON_SOCK", daemon_ipc.MOVEIT_SOCK)
+        try:
+            daemon_ipc.request(sock, {"cmd": "cancel"}, connect_timeout=0.15, timeout=0.5)
+        except (OSError, ValueError):
+            pass
+
     def emergency_stop(self) -> Dict[str, Any]:
         self.append_log("system", "触发软件急停：中断任务并调用 /piper_x/emergency_stop（实体急停优先）")
+        self._cancel_moveit_daemon_if_running()
         task_cancelled = self.cancel_task()
         ros_res = self._send_bridge_command({"cmd": "estop"}, timeout_s=5.0)
         ok = bool(ros_res.get("ok")) or task_cancelled
@@ -1332,6 +1375,7 @@ class ProcessManager:
             if proc is None or proc.poll() is not None:
                 return False
             self._task_cancel_requested = True
+        self._cancel_moveit_daemon_if_running()
         self.append_log("system", f"正在安全中断当前任务进程组 (PID={proc.pid})...")
         _terminate_process_group(proc, sigint_timeout=4.0, sigterm_timeout=2.0)
         return True

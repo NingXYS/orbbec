@@ -142,7 +142,8 @@ def execution_source_review(recognition, plan, binding_file=None, *, allow_nomin
             bridge = WireHandeyeBridge(bundle, snapshot,
                                        installation_confirmed=True,
                                        tool_file=tool, fixed_plane_file=plane,
-                                       base_z_offset_m=policy.get('base_z_offset_m', 0.))
+                                       base_z_offset_m=policy.get('base_z_offset_m', 0.),
+                                       defer_depth_plane=(plane is None))
         else:
             if (source.get('installation_confirmed') is not True or source.get('support_relation_confirmed') is not True
                     or source.get('center_height_m') != policy.get('center_height_over_board_m')):

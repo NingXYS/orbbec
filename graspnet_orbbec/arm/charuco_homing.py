@@ -270,6 +270,8 @@ class HomingGateConfig:
     min_common_corners: int = 6
     max_step_translation_m: float = 0.080
     max_step_rotation_deg: float = 15.0
+    step_clamp_translation_m: Optional[float] = None
+    step_clamp_rotation_deg: Optional[float] = None
     max_iterations: int = 10
     max_non_decreasing_steps: int = 2
     min_error_improvement_px: float = 1e-4
@@ -287,6 +289,12 @@ class HomingGateConfig:
             raise ValueError('最小公共角点数至少为 4')
         if self.max_step_translation_m <= 0 or self.max_step_rotation_deg <= 0:
             raise ValueError('单步平移/旋转上限必须为正')
+        if self.step_clamp_translation_m is not None:
+            if not 0.0 < self.step_clamp_translation_m <= self.max_step_translation_m:
+                raise ValueError('平滑限幅平移必须在 (0, max_step_translation_m] 内')
+        if self.step_clamp_rotation_deg is not None:
+            if not 0.0 < self.step_clamp_rotation_deg <= self.max_step_rotation_deg:
+                raise ValueError('平滑限幅旋转必须在 (0, max_step_rotation_deg] 内')
         if self.max_iterations < 1:
             raise ValueError('最大迭代步数至少为 1')
         if self.max_non_decreasing_steps < 1:
@@ -356,13 +364,15 @@ def compute_damped_flange_step(
     damping: float = 0.7,
     max_step_translation_m: float = 0.080,
     max_step_rotation_deg: float = 15.0,
+    step_clamp_translation_m: Optional[float] = None,
+    step_clamp_rotation_deg: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """计算一步 SE(3) 阻尼归零法兰步进，超限时 Fail-Closed 抛出 HomingGateError。
+    """计算一步 SE(3) 阻尼归零法兰步进，超硬上限 Fail-Closed 抛出 HomingGateError，可选单步平滑限幅。
 
     控制律：
       delta_T_cam = T_cam_board_curr @ inv(T_cam_board_ref)
       delta_T_flange_full = T_flange_cam @ delta_T_cam @ inv(T_flange_cam)
-      delta_T_flange = exp(damping * log(delta_T_flange_full))
+      delta_T_flange = exp(damping * scale * log(delta_T_flange_full))
       T_base_flange_next = T_base_flange_curr @ delta_T_flange
     """
     if not 0.0 < float(damping) <= 1.0:
@@ -380,19 +390,48 @@ def compute_damped_flange_step(
 
     twist = se3_log(delta_T_flange_full)
     delta_T_flange = se3_exp(float(damping) * twist)
-    step_trans_m = float(np.linalg.norm(delta_T_flange[:3, 3]))
-    step_rot_deg = math.degrees(rotation_angle_rad(np.eye(3), delta_T_flange[:3, :3]))
+    raw_step_trans_m = float(np.linalg.norm(delta_T_flange[:3, 3]))
+    raw_step_rot_deg = math.degrees(rotation_angle_rad(np.eye(3), delta_T_flange[:3, :3]))
 
-    if step_trans_m > float(max_step_translation_m):
+    # 先执行硬门控（防异常 PnP 跳变 / 移台过大），再执行可选平滑步幅限幅。
+    if raw_step_trans_m > float(max_step_translation_m):
         raise HomingGateError(
-            f'单步归零平移 {step_trans_m * 1000:.2f} mm 超过安全上限 '
+            f'单步归零平移 {raw_step_trans_m * 1000:.2f} mm 超过安全上限 '
             f'{max_step_translation_m * 1000:.1f} mm，已 Fail-Closed 中止'
         )
-    if step_rot_deg > float(max_step_rotation_deg):
+    if raw_step_rot_deg > float(max_step_rotation_deg):
         raise HomingGateError(
-            f'单步归零旋转 {step_rot_deg:.2f}° 超过安全上限 '
+            f'单步归零旋转 {raw_step_rot_deg:.2f}° 超过安全上限 '
             f'{max_step_rotation_deg:.1f}°，已 Fail-Closed 中止'
         )
+
+    step_trans_m = raw_step_trans_m
+    step_rot_deg = raw_step_rot_deg
+    scale = 1.0
+    if step_clamp_translation_m is not None:
+        clamp_t = float(step_clamp_translation_m)
+        if not math.isfinite(clamp_t) or clamp_t <= 0.0:
+            raise ValueError('step_clamp_translation_m 必须为正')
+        if step_trans_m > clamp_t:
+            scale = min(scale, clamp_t / step_trans_m)
+    if step_clamp_rotation_deg is not None:
+        clamp_r = float(step_clamp_rotation_deg)
+        if not math.isfinite(clamp_r) or clamp_r <= 0.0:
+            raise ValueError('step_clamp_rotation_deg 必须为正')
+        if step_rot_deg > clamp_r:
+            scale = min(scale, clamp_r / step_rot_deg)
+
+    step_clamped = scale < 1.0
+    if step_clamped:
+        delta_T_flange = se3_exp((float(damping) * scale) * twist)
+        step_trans_m = float(np.linalg.norm(delta_T_flange[:3, 3]))
+        step_rot_deg = math.degrees(rotation_angle_rad(np.eye(3), delta_T_flange[:3, :3]))
+        if step_clamp_translation_m is not None and step_trans_m > float(step_clamp_translation_m):
+            refine = (float(step_clamp_translation_m) / step_trans_m) * (1.0 - 1e-6)
+            scale *= refine
+            delta_T_flange = se3_exp((float(damping) * scale) * twist)
+            step_trans_m = float(np.linalg.norm(delta_T_flange[:3, 3]))
+            step_rot_deg = math.degrees(rotation_angle_rad(np.eye(3), delta_T_flange[:3, :3]))
 
     T_next = T_flange @ delta_T_flange
     return {
@@ -401,6 +440,10 @@ def compute_damped_flange_step(
         'delta_T_cam': delta_T_cam,
         'step_translation_m': step_trans_m,
         'step_rotation_deg': step_rot_deg,
+        'unclamped_step_translation_m': raw_step_trans_m,
+        'unclamped_step_rotation_deg': raw_step_rot_deg,
+        'step_clamped': step_clamped,
+        'step_clamp_scale': scale,
         'full_translation_m': full_trans_m,
         'full_rotation_deg': full_rot_deg,
     }
@@ -648,6 +691,8 @@ class HomingSession:
                 damping=self.gate.damping,
                 max_step_translation_m=self.gate.max_step_translation_m,
                 max_step_rotation_deg=self.gate.max_step_rotation_deg,
+                step_clamp_translation_m=self.gate.step_clamp_translation_m,
+                step_clamp_rotation_deg=self.gate.step_clamp_rotation_deg,
             )
         except HomingGateError as exc:
             return self._abort(str(exc), stats)
@@ -853,7 +898,7 @@ def aggregate_reference_corners(
     board_spec: Optional[Mapping[str, Any]] = None,
     min_frames: int = 5,
     min_corners: int = 6,
-    max_jitter_px: float = 1.5,
+    max_jitter_px: Optional[float] = 1.5,
 ) -> Dict[str, Any]:
     """对多帧静止检测结果按中位数聚合参考角点 u*，并校验角点抖动上限。"""
     if len(detections) < min_frames:
@@ -887,7 +932,7 @@ def aggregate_reference_corners(
         board_pts = charuco_board_corner_points_3d(board_spec)
         if not points_2d_non_collinear(board_pts[ids_kept, :2]):
             raise ValueError('多帧聚合参考角点在标定板平面共线')
-    if jitter_max > max_jitter_px:
+    if max_jitter_px is not None and jitter_max > max_jitter_px:
         raise ValueError(f'多帧静止角点最大抖动 {jitter_max:.3f} px 超过阈值 {max_jitter_px:.2f} px')
     return {
         'reference_corners_px': ref_corners,

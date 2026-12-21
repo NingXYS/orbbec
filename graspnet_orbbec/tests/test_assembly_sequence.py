@@ -366,3 +366,198 @@ def test_failed_pre_rotation_never_sends_final_line(fail):
     assert node.events[-1] == 'assembly_rotate'
     assert 'assembly' not in node.events
     assert node.events.count('open') == 1
+
+
+def test_joint_stage_uses_pilz_ptp_and_blocks_detour_before_execution():
+    """验证固定关节目标强制走 Pilz PTP，且先纯规划校验单调性、拦截绕路轨迹后再下发 ExecuteTrajectory。"""
+    import numpy as np
+    from unittest.mock import Mock
+    from action_msgs.msg import GoalStatus
+    from moveit_msgs.msg import MoveItErrorCodes, RobotTrajectory
+    from trajectory_msgs.msg import JointTrajectoryPoint
+    from arm.moveit_wire_adapter import transform_to_pose
+
+    args = runner.parser().parse_args(['--recognition', 'unused.json'])
+    stage = {
+        'name': 'return_start',
+        'kind': 'joint',
+        'pose': transform_to_pose(np.eye(4)),
+        'joint_names': list(runner.DEFAULT_JOINTS),
+        'joint_positions_rad': [0.5, 0.5, -0.5, 0.5, 0.0, 0.0],
+        'joint_goal_tolerance_rad': 0.001,
+    }
+    goal_node = SimpleNamespace(args=args, spec={'frame_id': 'base_link', 'tip_link': 'tcp_link'})
+    goal = runner.WireMoveGroup._goal(goal_node, stage, False)
+    assert goal.request.pipeline_id == 'pilz_industrial_motion_planner'
+    assert goal.request.planner_id == 'PTP'
+
+    # 构造带 J4 反向绕路（0.2 -> -0.3 -> 0.5）的异常规划轨迹，验证绝不下发 _execute_trajectory
+    bad_traj = RobotTrajectory()
+    bad_traj.joint_trajectory.joint_names = list(runner.DEFAULT_JOINTS)
+    for pos in ([0.0, 0.0, 0.0, 0.2, 0.0, 0.0], [0.25, 0.25, -0.25, -0.3, 0.0, 0.0], stage['joint_positions_rad']):
+        pt = JointTrajectoryPoint()
+        pt.positions = list(pos)
+        bad_traj.joint_trajectory.points.append(pt)
+
+    node = Mock()
+    node.args = args
+    node.spec = {'frame_id': 'base_link', 'tip_link': 'tcp_link'}
+    node._joint_positions = dict(zip(runner.DEFAULT_JOINTS, [0.0, 0.0, 0.0, 0.2, 0.0, 0.0]))
+    node._goal.side_effect = lambda *a, **kw: runner.WireMoveGroup._goal(node, *a, **kw)
+    send_fut = Mock(done=lambda: True)
+    handle = Mock(accepted=True)
+    send_fut.result.return_value = handle
+    node._move.send_goal_async.return_value = send_fut
+    node._spin_for.return_value = True
+    node._action_result.return_value = SimpleNamespace(
+        status=GoalStatus.STATUS_SUCCEEDED,
+        result=SimpleNamespace(
+            error_code=SimpleNamespace(val=MoveItErrorCodes.SUCCESS),
+            planned_trajectory=bad_traj,
+            planning_time=0.05,
+        ),
+    )
+
+    with pytest.raises(ValueError, match='防绕路保护'):
+        runner.WireMoveGroup.plan_or_execute(node, 'return_start', stage, False)
+    # MoveGroup 必须是 plan_only=True，且 ExecuteTrajectory 绝未被调用
+    sent_goal = node._move.send_goal_async.call_args.args[0]
+    assert sent_goal.planning_options.plan_only is True
+    node._execute_trajectory.send_goal_async.assert_not_called()
+
+    # 改为单调 PTP 轨迹后，应校验通过并调用 ExecuteTrajectory 执行
+    good_traj = RobotTrajectory()
+    good_traj.joint_trajectory.joint_names = list(runner.DEFAULT_JOINTS)
+    for pos in ([0.0, 0.0, 0.0, 0.2, 0.0, 0.0], [0.25, 0.25, -0.25, 0.35, 0.0, 0.0], stage['joint_positions_rad']):
+        pt = JointTrajectoryPoint()
+        pt.positions = list(pos)
+        good_traj.joint_trajectory.points.append(pt)
+    exec_wrapped = SimpleNamespace(
+        status=GoalStatus.STATUS_SUCCEEDED,
+        result=SimpleNamespace(error_code=SimpleNamespace(val=MoveItErrorCodes.SUCCESS)),
+    )
+    node._action_result.side_effect = [
+        SimpleNamespace(
+            status=GoalStatus.STATUS_SUCCEEDED,
+            result=SimpleNamespace(
+                error_code=SimpleNamespace(val=MoveItErrorCodes.SUCCESS),
+                planned_trajectory=good_traj,
+                planning_time=0.04,
+            ),
+        ),
+        exec_wrapped,
+    ]
+    exec_fut = Mock(done=lambda: True)
+    exec_fut.result.return_value = Mock(accepted=True)
+    node._execute_trajectory.wait_for_server.return_value = True
+    node._execute_trajectory.send_goal_async.return_value = exec_fut
+
+    res = runner.WireMoveGroup.plan_or_execute(node, 'return_start', stage, False)
+    assert res['ok'] is True
+    assert res['planner_pipeline'] == 'pilz_industrial_motion_planner'
+    assert res['planner_id'] == 'PTP'
+    assert res['monotonic_check']['max_detour_deg'] < 1e-6
+    node._execute_trajectory.send_goal_async.assert_called_once()
+
+
+def test_arrival_wait_aborts_immediately_on_diagnostics_fault():
+    """验证到位等待期间切入示教/急停/故障时立即中止，而非傻等 20 s 到位超时。"""
+    import numpy as np
+    from arm.moveit_wire_adapter import transform_to_pose
+
+    args = SimpleNamespace(arrival_timeout=20.0, arrival_joint_tolerance_rad=0.02)
+    polls = {'n': 0}
+
+    def fail_diag():
+        polls['n'] += 1
+        raise ValueError('当前控制模式不适合MoveIt执行：ctrl_mode=2')
+
+    node = SimpleNamespace(
+        args=args,
+        _joint_positions=dict(zip(runner.DEFAULT_JOINTS, [0.0] * 6)),
+        _tcp_pose=runner.pose_matrix(transform_to_pose(np.eye(4))),
+        _tcp_seen_at=runner.time.monotonic(),
+        _require_joint_feedback=lambda names: None,
+        _require_safe_diagnostics=fail_diag,
+        _spin_for=lambda timeout, pred: pred(),
+    )
+    stage = {
+        'joint_names': list(runner.DEFAULT_JOINTS),
+        'joint_positions_rad': [0.5] * 6,
+        'T_base_flange': np.eye(4).tolist(),
+    }
+    with pytest.raises(ValueError, match='ctrl_mode=2'):
+        runner.WireMoveGroup.wait_start_pose_arrival(node, stage)
+    assert polls['n'] == 1
+    with pytest.raises(ValueError, match='ctrl_mode=2'):
+        runner.WireMoveGroup.wait_actual_joints(node, stage)
+    assert polls['n'] == 2
+
+
+def test_plan_and_execute_cartesian_line_validates_geodesic_speed_and_collision():
+    """验证通用笛卡尔直线接口完整校验测地直线、防翻肘、限速与逐点碰撞。"""
+    import numpy as np
+    from moveit_msgs.msg import MoveItErrorCodes, RobotTrajectory
+    from trajectory_msgs.msg import JointTrajectoryPoint
+
+    urdf_text = (
+        ROOT.parent
+        / 'agilex_official_ws/src/agx_arm_ros/src/agx_arm_description/agx_arm_urdf/piper_x/urdf/piper_x_description.urdf'
+    ).read_text(encoding='utf-8')
+    q0 = [0.5, 1.4, -1.7, 0.2, 0.8, -0.3]
+    T0 = np.eye(4, dtype=np.float64)
+    T0[:3, 3] = [0.35, 0.20, 0.48]
+    T1 = T0.copy()
+    T1[:3, 3] = [0.37, 0.19, 0.48]
+
+    traj = RobotTrajectory()
+    traj.joint_trajectory.joint_names = list(runner.DEFAULT_JOINTS)
+    fk_map = {}
+    for i in range(6):
+        alpha = i / 5.0
+        q = [v + alpha * 0.02 for v in q0]
+        pt = JointTrajectoryPoint()
+        pt.positions = q
+        pt.velocities = [0.02] * 6
+        pt.accelerations = [0.0] * 6
+        pt.time_from_start.sec = 0
+        pt.time_from_start.nanosec = i * 50_000_000  # 故意偏快，触发限速拉伸
+        traj.joint_trajectory.points.append(pt)
+        Ti = T0.copy()
+        Ti[:3, 3] = T0[:3, 3] + alpha * (T1[:3, 3] - T0[:3, 3])
+        fk_map[tuple(round(v, 6) for v in q)] = Ti
+
+    validity_count = {'n': 0}
+
+    def fake_call_service(kind, service, request):
+        if service == 'compute_cartesian_path':
+            return SimpleNamespace(
+                error_code=SimpleNamespace(val=MoveItErrorCodes.SUCCESS),
+                fraction=1.0,
+                solution=traj,
+            )
+        if service == 'check_state_validity':
+            validity_count['n'] += 1
+            return SimpleNamespace(valid=True)
+        raise AssertionError(f'unexpected service {service}')
+
+    args = runner.parser().parse_args(['--recognition', 'unused.json'])
+    node = SimpleNamespace(
+        args=args,
+        spec={'frame_id': 'base_link', 'tip_link': 'tcp_link'},
+        _joint_positions=dict(zip(runner.DEFAULT_JOINTS, q0), gripper=0.05),
+        _require_joint_feedback=lambda names=None: None,
+        _call_service=fake_call_service,
+        _assembly_fk=lambda names, pos: fk_map[tuple(round(v, 6) for v in pos)],
+    )
+    node._check_trajectory_state_validity = lambda j, w, label='': runner.WireMoveGroup._check_trajectory_state_validity(
+        node, j, w, label=label
+    )
+    res = runner.WireMoveGroup.plan_and_execute_cartesian_line(
+        node, 'homing_step_01', q0, T1, plan_only=True, urdf_text=urdf_text, max_speed_m_s=0.030
+    )
+    assert res['ok'] is True
+    assert res['kind'] == 'cartesian_line'
+    assert res['cartesian_check']['max_speed_m_s'] <= 0.030 + 1e-9
+    assert res['cartesian_check']['max_lateral_error_m'] < 1e-6
+    assert validity_count['n'] == 6

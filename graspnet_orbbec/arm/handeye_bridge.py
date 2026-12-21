@@ -229,16 +229,17 @@ class HandeyeBundle:
 class WireHandeyeBridge:
     def __init__(self, bundle, snapshot, *, center_height_m=None,
                  support_relation_confirmed=False, installation_confirmed=False, tool_file=None,
-                 base_z_offset_m=0.0, fixed_plane_file=None):
+                 base_z_offset_m=0.0, fixed_plane_file=None, defer_depth_plane=False):
         self.bundle, self.snapshot = bundle, Path(snapshot).resolve(strict=True)
         self.image = cv2.imread(str(self.snapshot/'capture/rgb.png'))
         if self.image is None or self.image.shape[1::-1] != bundle.size:
             raise ValueError('快照缺少匹配标定分辨率的RGB图像')
         bundle.check_camera(read_json(self.snapshot/'capture/camera.json'))
         self.pair = read_json(self.snapshot/'pair.json')
+        rgb_file_sha = sha256(self.snapshot/'capture/rgb.png')
         if (self.pair.get('status') != 'paired_stationary'
                 or self.pair.get('calibration_sha256') != bundle.settings['sha256']
-                or self.pair.get('image_sha256') != sha256(self.snapshot/'capture/rgb.png')):
+                or self.pair.get('image_sha256') != rgb_file_sha):
             raise ValueError('快照配对或标定指纹不匹配，不能跨帧沿用位姿')
         # 重验原始反馈与图像覆盖，不把手写T_base_flange当作实时反馈证据。
         from arm.stationary_capture import verify_snapshot
@@ -256,7 +257,10 @@ class WireHandeyeBridge:
         self.installation_confirmed = installation_confirmed
         self.tool = read_json(tool_file) if tool_file else None
         from arm.source_validation import SNAPSHOT_FILES
-        self.source_files = {name: sha256(self.snapshot/name) for name in SNAPSHOT_FILES}
+        self.source_files = {
+            name: (rgb_file_sha if name == 'capture/rgb.png' else sha256(self.snapshot/name))
+            for name in SNAPSHOT_FILES
+        }
         def file_contract(path):
             return None if path is None else {'path': str(Path(path).resolve(strict=True)), 'sha256': sha256(path)}
         self.source_tool = file_contract(tool_file)
@@ -277,6 +281,8 @@ class WireHandeyeBridge:
                     fixed_plane_file, bundle, self.t_base_flange,
                     base_z_offset_m=self.base_z_offset_m,
                 )
+            elif defer_depth_plane:
+                self.plane = None
             else:
                 try:
                     self.plane = fit_depth_support_plane(self.depth_m, bundle.k, bundle.d)

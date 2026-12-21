@@ -24,7 +24,7 @@ from common import daemon_ipc  # noqa: E402
 
 
 class FrameSlot:
-    """最新一帧（已对齐）及单调序号。"""
+    """最新一帧（按需对齐）及单调序号。空闲时仅更新心跳，避免 30fps 软件对齐空转争抢 CPU。"""
 
     def __init__(self):
         self.cond = threading.Condition()
@@ -32,6 +32,15 @@ class FrameSlot:
         self.frame = None
         self.updated = 0.0
         self.error = None
+        self._align_waiters = 0
+
+    def needs_aligned(self) -> bool:
+        with self.cond:
+            return self.frame is None or self._align_waiters > 0
+
+    def heartbeat(self) -> None:
+        with self.cond:
+            self.updated = time.monotonic()
 
     def put(self, frame):
         with self.cond:
@@ -41,8 +50,12 @@ class FrameSlot:
 
     def wait_newer(self, seq, timeout):
         with self.cond:
-            self.cond.wait_for(lambda: self.seq > seq, timeout)
-            return (self.seq, self.frame) if self.seq > seq else (None, None)
+            self._align_waiters += 1
+            try:
+                self.cond.wait_for(lambda: self.seq > seq, timeout)
+                return (self.seq, self.frame) if self.seq > seq else (None, None)
+            finally:
+                self._align_waiters = max(0, self._align_waiters - 1)
 
 
 def write_snapshot(frame, out_dir: Path):
@@ -154,6 +167,9 @@ def _grab_loop(args, slot: FrameSlot, stop: threading.Event):
                 continue
             if not g._within_receive_window(cf.get_system_timestamp_us(), df.get_system_timestamp_us(),
                                             args.max_pair_delta_us):
+                continue
+            if not slot.needs_aligned():
+                slot.heartbeat()
                 continue
             aligned = align_filter.process(frames)
             if aligned is None:

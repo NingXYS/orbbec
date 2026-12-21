@@ -13,7 +13,9 @@ import signal
 import sys
 import threading
 import time
+import uuid
 
+import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +36,7 @@ class YoloRecognitionService:
         self._model_factory = model_factory
         self._lock = threading.Lock()
         self._models: dict[str, object] = {}
+        self._pending_infer: dict[str, tuple[str, object, float]] = {}
         self.stop = threading.Event()
         self.ready = False
         self.error: str | None = None
@@ -112,12 +115,49 @@ class YoloRecognitionService:
                 "error": self.error,
             }
 
-        if cmd == "recognize":
+        if cmd == "infer_image":
+            t0 = time.perf_counter()
+            rgb_path = Path(msg["rgb_path"]).resolve(strict=True)
+            cfg_path = msg.get("config")
+            if cfg_path is None and msg.get("binding"):
+                bundle = HandeyeBundle(msg["binding"])
+                if isinstance(getattr(bundle, "settings", None), dict):
+                    rel_cfg = bundle.settings.get("config_file")
+                    if rel_cfg:
+                        cfg_path = str(ROOT / rel_cfg)
+            cfg = load_config(cfg_path or str(self.default_config_path))
+            if msg.get("roi") is not None:
+                cfg["wire"]["auto"]["roi_xyxy"] = msg["roi"]
+            image = cv2.imread(str(rgb_path))
+            if image is None:
+                return {"ok": False, "error": f"无法读取RGB图像: {rgb_path}"}
+            with self._lock:
+                rec = AutomaticWireRecognizer(cfg)
+                if cfg.get_path("wire.auto.method", "line_prompts") == "yolo_seg":
+                    weights = self._resolve_weights(cfg)
+                    rec.yolo_seg_model = self._get_or_load_model(weights, cfg)
+                t_rec0 = time.perf_counter()
+                result = rec.recognize(image)
+                recognize_s = time.perf_counter() - t_rec0
+                token = uuid.uuid4().hex[:16]
+                if len(self._pending_infer) >= 2:
+                    oldest = next(iter(self._pending_infer))
+                    self._pending_infer.pop(oldest, None)
+                self._pending_infer[token] = (str(rgb_path), result, recognize_s)
+            return {
+                "ok": True,
+                "infer_token": token,
+                "recognize_s": recognize_s,
+                "total_s": time.perf_counter() - t0,
+            }
+
+        if cmd in ("recognize", "finalize_recognize"):
             t0 = time.perf_counter()
             with self._lock:
                 bundle = HandeyeBundle(msg["binding"])
                 center_height_mm = msg.get("center_height_mm")
                 base_z_offset_mm = float(msg.get("base_z_offset_mm") or 0.0)
+                t_br_init0 = time.perf_counter()
                 bridge = WireHandeyeBridge(
                     bundle,
                     msg["snapshot"],
@@ -127,7 +167,9 @@ class YoloRecognitionService:
                     tool_file=msg.get("tool"),
                     base_z_offset_m=base_z_offset_mm / 1000.0,
                     fixed_plane_file=msg.get("fixed_plane"),
+                    defer_depth_plane=True,
                 )
+                bridge_init_s = time.perf_counter() - t_br_init0
                 cfg_path = msg.get("config")
                 if cfg_path is None and isinstance(getattr(bundle, "settings", None), dict):
                     rel_cfg = bundle.settings.get("config_file")
@@ -138,15 +180,28 @@ class YoloRecognitionService:
                 if msg.get("roi") is not None:
                     cfg["wire"]["auto"]["roi_xyxy"] = msg["roi"]
 
-                rec = AutomaticWireRecognizer(cfg)
-                if cfg.get_path("wire.auto.method", "line_prompts") == "yolo_seg":
-                    weights = self._resolve_weights(cfg)
-                    rec.yolo_seg_model = self._get_or_load_model(weights, cfg)
+                cached = None
+                token = msg.get("infer_token")
+                if cmd == "finalize_recognize" and token:
+                    item = self._pending_infer.pop(str(token), None)
+                    expected_rgb = str((bridge.snapshot / "capture/rgb.png").resolve())
+                    if item is not None and item[0] == expected_rgb:
+                        cached = item
 
-                t_rec0 = time.perf_counter()
-                result = rec.recognize(bridge.image)
-                recognize_s = time.perf_counter() - t_rec0
+                if cached is not None:
+                    _, result, recognize_s = cached
+                    infer_reused = True
+                else:
+                    rec = AutomaticWireRecognizer(cfg)
+                    if cfg.get_path("wire.auto.method", "line_prompts") == "yolo_seg":
+                        weights = self._resolve_weights(cfg)
+                        rec.yolo_seg_model = self._get_or_load_model(weights, cfg)
+                    t_rec0 = time.perf_counter()
+                    result = rec.recognize(bridge.image)
+                    recognize_s = time.perf_counter() - t_rec0
+                    infer_reused = False
 
+                t_pol0 = time.perf_counter()
                 boundaries = dict(result.automation.get("terminal_boundary_suggestions", {}))
                 boundaries.update(dict(result.automation.get("yolo_auto_boundaries", {})))
                 for name, x, y in msg.get("boundary", []):
@@ -154,6 +209,7 @@ class YoloRecognitionService:
                 apply_grasp_policy(result, cfg, boundaries)
                 for pt in msg.get("boundary_point", []):
                     confirm_body_boundary(result, pt, cfg)
+                policy_s = time.perf_counter() - t_pol0
 
                 t_br0 = time.perf_counter()
                 bridge.apply(result, cfg)
@@ -163,8 +219,15 @@ class YoloRecognitionService:
                 if not out:
                     from datetime import datetime
                     out = str(ROOT / "output/wire_grasp" / datetime.now().strftime("recognition_%Y%m%d_%H%M%S_%f"))
+                result.automation["timing_ms"] = {
+                    "bridge_init_ms": round(bridge_init_s * 1000.0, 1),
+                    "recognize_ms": round(recognize_s * 1000.0, 1),
+                    "policy_ms": round(policy_s * 1000.0, 1),
+                    "bridge_apply_ms": round(bridge_s * 1000.0, 1),
+                    "infer_reused": infer_reused,
+                }
                 t_sv0 = time.perf_counter()
-                saved = save_result(result, out)
+                saved = save_result(result, out, source_rgb_path=bridge.snapshot / "capture/rgb.png")
                 save_s = time.perf_counter() - t_sv0
 
                 ready_plans = [
@@ -176,17 +239,40 @@ class YoloRecognitionService:
                     }
                     for p in result.grasp_plans
                 ]
+                total_s = time.perf_counter() - t0
                 reply = {
                     "ok": True,
                     "saved": str(saved),
                     "ready_plans": ready_plans,
+                    "infer_reused": infer_reused,
                     "timing_s": {
-                        "total_s": time.perf_counter() - t0,
+                        "total_s": total_s,
+                        "bridge_init_s": bridge_init_s,
                         "recognize_s": recognize_s,
+                        "policy_s": policy_s,
                         "bridge_s": bridge_s,
                         "save_s": save_s,
                     },
                 }
+                if msg.get("select_candidate"):
+                    from arm.moveit_wire_adapter import select_best_auto_candidate, select_grasp_plan
+                    rec_dict = result.to_dict()
+                    override_id = msg.get("candidate_id") or None
+                    if override_id:
+                        plan = select_grasp_plan(rec_dict, override_id)
+                        blockers = plan.get("readiness_blockers", [])
+                        if blockers:
+                            return {"ok": False, "error": f"指定候选 {override_id} 存在阻断: {blockers}"}
+                        reply["chosen_id"] = override_id
+                        reply["selection_meta"] = {
+                            "candidate_id": override_id,
+                            "stage": "manual_override",
+                            "grasp_base_m": plan.get("grasp_base_m"),
+                        }
+                    else:
+                        _, _, meta = select_best_auto_candidate(rec_dict)
+                        reply["chosen_id"] = meta["candidate_id"]
+                        reply["selection_meta"] = meta
                 if not msg.get("quiet", False):
                     reply["result_dict"] = result.to_dict()
                 return reply
@@ -205,6 +291,9 @@ def main(argv=None):
 
     os.environ.setdefault("YOLO_OFFLINE", "true")
     os.environ.setdefault("YOLO_AUTOINSTALL", "false")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
     service = YoloRecognitionService(args.config)
     server = daemon_ipc.JsonUnixServer(args.socket, service.dispatch)
     server.serve_in_thread()

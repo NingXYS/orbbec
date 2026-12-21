@@ -78,14 +78,88 @@ def build_start_pose_spec(start_stage, *, frame_id, tip_link, expected_parent_fr
 
 
 def run_start_pose_sequence(node, args, start_stage, report, recheck_start_pose):
-    """校验运行模型、安全诊断与控制门控后执行或规划回到开始位置。"""
+    """校验运行模型、安全诊断与控制门控后执行或规划回到开始位置。
+
+    当机械臂当前处于外伸工作位且跨越较大 J1 方位角时，自动插入两段式安全退回：
+    先锁定 J1、将 J2..J6 收拢至开始位收拢构型（远离白板与侧方支架），再单轴转回开始位。
+    """
+    from arm.assembly_fixture import plan_safe_joint_transit_waypoint, transform_to_pose
+
+    joint_names = list(start_stage.get('joint_names', args.joints))
+    joints_map = getattr(node, '_joint_positions', None) or {}
+    transit = None
+    if all(j in joints_map for j in joint_names):
+        q_curr = [float(joints_map[j]) for j in joint_names]
+        T_curr = None
+        fk_fn = getattr(node, '_assembly_fk', None)
+        if callable(fk_fn):
+            T_curr = fk_fn(joint_names, q_curr)
+        candidate = plan_safe_joint_transit_waypoint(
+            q_curr,
+            start_stage['joint_positions_rad'],
+            T_curr=T_curr,
+            T_goal=start_stage.get('T_base_flange'),
+        )
+        if candidate is not None and candidate.get('mode') == 'retract_then_yaw':
+            transit = candidate
+
     if args.execute:
         recheck_start_pose()
         node._require_safe_diagnostics()
         report['feedback_checks']['control_gate'] = node.require_control_gate_ready()
         report['feedback_checks']['start_pose_runtime'] = node.validate_start_pose_goal(start_stage)
+
+    start_positions = None
+    start_is_diff = True
+    if transit is not None:
+        q_mid = list(transit['joint_positions_rad'])
+        fk_fn = getattr(node, '_assembly_fk', None)
+        if callable(fk_fn):
+            T_mid = fk_fn(joint_names, q_mid)
+            retract_T = T_mid.tolist()
+            retract_pose = transform_to_pose(T_mid, 'return_start_retract')
+        else:
+            retract_T = start_stage['T_base_flange']
+            retract_pose = start_stage['pose']
+        retract_stage = {
+            'name': 'return_start_retract',
+            'kind': 'joint',
+            'target_id': f"{start_stage.get('target_id', 'start')}:safe_retract",
+            'joint_names': joint_names,
+            'joint_positions_rad': q_mid,
+            'T_base_flange': retract_T,
+            'pose': retract_pose,
+            'joint_goal_tolerance_rad': 0.002,
+        }
+        report['feedback_checks']['safe_transit'] = {
+            **transit,
+            'stage_name': 'return_start_retract',
+            'T_base_flange': retract_T,
+        }
+        validate_fn = getattr(node, 'validate_start_pose_goal', None)
+        if callable(validate_fn):
+            report['feedback_checks']['return_start_retract_runtime'] = validate_fn(retract_stage)
+        if args.execute:
+            node._require_safe_diagnostics()
+            node._motion_audit.attempt('return_start_retract')
+        retract_res = node.plan_or_execute('return_start_retract', retract_stage, not args.execute)
+        report['motion_results'].append(retract_res)
+        if args.execute:
+            report['feedback_checks']['return_start_retract_arrival'] = node.wait_start_pose_arrival(retract_stage)
+            recheck_start_pose()
+            node._require_safe_diagnostics()
+        else:
+            start_positions = retract_res.get('final_joint_positions', q_mid)
+            start_is_diff = False
+
+    if args.execute:
         node._motion_audit.attempt('return_start')
-    result = node.plan_or_execute('return_start', start_stage, not args.execute)
+    if start_positions is not None:
+        result = node.plan_or_execute(
+            'return_start', start_stage, not args.execute, start_positions, start_is_diff
+        )
+    else:
+        result = node.plan_or_execute('return_start', start_stage, not args.execute)
     report['motion_results'].append(result)
     if args.execute:
         report['feedback_checks']['return_start_arrival'] = node.wait_start_pose_arrival(start_stage)

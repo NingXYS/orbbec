@@ -1,5 +1,9 @@
-"""固定开始/拍照待命位置的数据校验；不访问机械臂或 ROS。"""
+"""固定开始/拍照待命位置的数据校验与安全关节过渡规划辅助；不访问机械臂或 ROS。"""
 
+from arm.assembly_fixture import (
+    plan_safe_joint_transit_waypoint,
+    validate_joint_trajectory_monotonic,
+)
 from arm.assembly_target import (
     JOINT_NAMES,
     load_fixed_joint_target,
@@ -50,6 +54,8 @@ __all__ = [
     'DEFAULT_START_POSE_RELPATH',
     'JOINT_NAMES',
     'load_start_pose',
+    'plan_safe_joint_transit_waypoint',
+    'validate_joint_trajectory_monotonic',
     'validate_runtime_start_pose',
     'validate_urdf_joint_limits',
 ]

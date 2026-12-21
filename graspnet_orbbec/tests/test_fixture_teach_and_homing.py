@@ -715,3 +715,183 @@ def test_home_assembly_fixture_resettles_on_high_jitter_and_converges_default_to
     assert report['homing_result']['mean_corner_error_px'] < 1.50
     reloaded = load_assembly_fixture(env['fixture_path'], root=ROOT, require_converged=True)
     assert reloaded['latest_homing']['status'] == 'converged'
+
+
+def test_charuco_detect_cli_returns_recoverable_jitter_exceeded_exit_1(tmp_path):
+    """验证余震抖动 > 1.5 px 时 charuco_detect_cli 返回结构化 jitter_exceeded=True 与退出码 1（不硬崩溃）。"""
+    binding_path = _make_synthetic_binding(tmp_path)
+    bundle = HandeyeBundle(binding_path)
+    spec_l = FIXTURE_CHARUCO_PRESETS['fixture_left']
+    b_l, _, _ = build_charuco_board(spec_l)
+    w, h = bundle.size
+    board_bgr = cv2.cvtColor(b_l.generateImage((280, 280), marginSize=20, borderBits=1), cv2.COLOR_GRAY2BGR)
+
+    # 3 帧中第 3 帧整体平移 3 px（模拟停稳余震），超过 1.5 px 阈值
+    img_paths = []
+    for idx, shift_x in enumerate([0, 0, 3]):
+        canvas = np.full((h, w, 3), 255, dtype=np.uint8)
+        canvas[260:540, 220 + shift_x:500 + shift_x] = board_bgr
+        p = tmp_path / f'jitter_frame_{idx}.png'
+        cv2.imwrite(str(p), canvas)
+        img_paths.append(p)
+
+    out_dir = tmp_path / 'cli_jitter_out'
+    rc = detect_cli_main([
+        '--binding', str(binding_path),
+        '--fixture-id', 'fixture_left',
+        '--images', *[str(p) for p in img_paths],
+        '--out-dir', str(out_dir),
+    ])
+    assert rc == 1
+    res = json.loads((out_dir / 'charuco_result.json').read_text(encoding='utf-8'))
+    assert res['ok'] is False
+    assert res['jitter_exceeded'] is True
+    assert res['corner_count'] == 9
+    assert res['max_jitter_px'] > 1.5
+    assert (out_dir / 'charuco_overlay.png').is_file()
+
+
+def test_home_assembly_fixture_retries_hard_jitter_without_entering_search_grid(tmp_path):
+    """验证标定板在视野内但抖动 > 1.5 px（jitter_exceeded=True）时多次静置重试并收敛，绝不误入 3x3 网格搜寻。"""
+    env = _setup_homing_fixture_env(tmp_path, initial_converged=True)
+    M_shift = _make_transform([0.0, 0.0, 1.5], [0.045, -0.050, 0.004])
+    T_base_board_new = M_shift @ env['T_base_board0']
+
+    node = _FakeHomingNode(env['T_photo0'], env['q_photo0'])
+    args = home_build_parser().parse_args([
+        '--fixture', str(env['fixture_path']), '--execute', '--settle-s', '0',
+    ])
+    assert args.step_clamp_mm == pytest.approx(25.0)
+    assert args.search_step_mm == pytest.approx(35.0)
+    assert args.max_settle_retries == 3
+
+    seen_tags = []
+
+    def fake_probe(tag):
+        seen_tags.append(tag)
+        # 前两次在 photo0 模拟余震抖动 2.1 px / 1.7 px（与 12/17 现场完全一致），第 3 次稳态恢复
+        if tag == 'iter_00_photo0':
+            return {'ok': False, 'jitter_exceeded': True, 'corner_count': 9, 'max_jitter_px': 2.1, 'reason': '抖动超限'}
+        if tag == 'iter_00_photo0_resettled':
+            return {'ok': False, 'jitter_exceeded': True, 'corner_count': 9, 'max_jitter_px': 1.7, 'reason': '抖动超限'}
+        T_cb = np.linalg.inv(node.T_current @ env['T_fc_true']) @ T_base_board_new
+        corners = project_board_corners(T_cb, env['spec'], env['K'], env['D'])
+        pnp = estimate_board_pose(corners, env['spec'], env['K'], env['D'])
+        return {
+            'ok': True,
+            'jitter_exceeded': False,
+            'corners_px': corners,
+            'corner_count': len(corners),
+            'max_jitter_px': 0.20,
+            'T_cam_board': pnp['T_cam_board'].tolist(),
+            'T_cam_board_ref': env['ref_pnp']['T_cam_board'].tolist(),
+        }
+
+    report = _empty_report(env['fixture'])
+    run_visual_homing(
+        node, args, env['fixture'], env['handeye_meta'],
+        fake_probe, report, lambda: None, root=ROOT,
+    )
+    assert report['status'] == 'converged'
+    assert 'iter_00_photo0_resettled' in seen_tags
+    assert 'iter_00_photo0_resettled_2' in seen_tags
+    assert not any(t.startswith('search_grid') for t in seen_tags)
+    assert any(step.get('step_clamped') for step in report['homing_iterations'])
+
+    # 若连续 3 次重试后抖动仍超限，必须直接报错中止且严禁进入 search_grid 或修改配置
+    before_bytes = env['fixture_path'].read_bytes()
+    search_tags = []
+
+    def always_jitter(tag):
+        search_tags.append(tag)
+        return {'ok': False, 'jitter_exceeded': True, 'corner_count': 9, 'max_jitter_px': 2.3, 'reason': '持续振动'}
+
+    report2 = _empty_report(env['fixture'])
+    with pytest.raises(RuntimeError, match='不进入网格搜寻'):
+        run_visual_homing(
+            _FakeHomingNode(env['T_photo0'], env['q_photo0']),
+            args, env['fixture'], env['handeye_meta'],
+            always_jitter, report2, lambda: None, root=ROOT,
+        )
+    assert search_tags == [
+        'iter_00_photo0',
+        'iter_00_photo0_resettled',
+        'iter_00_photo0_resettled_2',
+        'iter_00_photo0_resettled_3',
+    ]
+    assert env['fixture_path'].read_bytes() == before_bytes
+
+
+def test_home_assembly_fixture_safe_transit_and_cartesian_line_steps(tmp_path):
+    """验证从收拢开始位飞向拍照位自动插入两段式安全过渡，且归零步进优先走笛卡尔直线通道。"""
+    env = _setup_homing_fixture_env(tmp_path, initial_converged=False)
+    M_shift = _make_transform([0.0, 0.0, 2.0], [0.020, -0.015, 0.005])
+    T_base_board_new = M_shift @ env['T_base_board0']
+
+    class _CartesianTransitNode(_FakeHomingNode):
+        def __init__(self, T_photo0, q_photo0, q_start, T_start):
+            super().__init__(T_photo0, q_photo0)
+            self._joint_positions = dict(zip(JOINT_NAMES, q_start))
+            self._pose_by_q[tuple(round(v, 7) for v in q_start)] = T_start.copy()
+            q_mid = [q_photo0[0], *q_start[1:6]]
+            T_mid = T_start.copy()
+            self._pose_by_q[tuple(round(v, 7) for v in q_mid)] = T_mid
+            self.stages_seen = []
+            self.cartesian_calls = []
+
+        def plan_or_execute(self, name, stage, plan_only, start_positions=None, start_is_diff=True):
+            self.stages_seen.append((name, plan_only, start_positions))
+            return super().plan_or_execute(name, stage, plan_only, start_positions, start_is_diff)
+
+        def plan_and_execute_cartesian_line(
+            self, name, start_joints, target_T, *, plan_only, urdf_text=None,
+            max_speed_m_s=0.030, max_joint_jump_deg=35.0, label=None,
+        ):
+            self.cartesian_calls.append((name, plan_only, max_speed_m_s))
+            q_end = self._q_for_transform(target_T)
+            if not plan_only:
+                self.q_current = list(q_end)
+                self.T_current = target_T.copy()
+                self._motion_audit.observe({'joint1': 0.0}, {'joint1': 0.1})
+            return {
+                'name': name,
+                'ok': True,
+                'plan_only': plan_only,
+                'kind': 'cartesian_line',
+                'final_joint_positions': list(q_end),
+                'final_T_base_flange': target_T.tolist(),
+                'cartesian_check': {'max_speed_m_s': max_speed_m_s},
+            }
+
+    # 模拟初始位于收拢开始位（与 photo0 存在大 J1 跨度及明显半径差 r_photo0 > r_start + 80mm）
+    q_start = [-0.70, 0.72, -0.67, 0.83, -0.58, 0.36]
+    T_start = _make_transform([0.0, 0.0, 0.0], [0.060, -0.050, 0.250])
+
+    node = _CartesianTransitNode(env['T_photo0'], env['q_photo0'], q_start, T_start)
+    args = home_build_parser().parse_args([
+        '--fixture', str(env['fixture_path']), '--execute', '--settle-s', '0',
+    ])
+
+    def fake_probe(_tag):
+        T_cb = np.linalg.inv(node.T_current @ env['T_fc_true']) @ T_base_board_new
+        corners = project_board_corners(T_cb, env['spec'], env['K'], env['D'])
+        pnp = estimate_board_pose(corners, env['spec'], env['K'], env['D'])
+        return {
+            'ok': True,
+            'corners_px': corners,
+            'corner_count': len(corners),
+            'max_jitter_px': 0.10,
+            'T_cam_board': pnp['T_cam_board'].tolist(),
+            'T_cam_board_ref': env['ref_pnp']['T_cam_board'].tolist(),
+        }
+
+    report = _empty_report(env['fixture'])
+    run_visual_homing(
+        node, args, env['fixture'], env['handeye_meta'],
+        fake_probe, report, lambda: None, root=ROOT,
+    )
+    assert report['status'] == 'converged'
+    assert [s[0] for s in node.stages_seen] == ['homing_photo0_transit', 'homing_photo0']
+    assert report['feedback_checks']['photo0_safe_transit']['mode'] == 'yaw_then_extend'
+    assert len(node.cartesian_calls) >= 1
+    assert all(spd == pytest.approx(0.030) for _, _, spd in node.cartesian_calls)

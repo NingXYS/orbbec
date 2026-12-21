@@ -467,3 +467,117 @@ def test_search_grid_poses_and_reference_corner_aggregation():
     frames[-1]['corners_px']['0'][0] += 5.0
     with pytest.raises(ValueError, match='抖动'):
         aggregate_reference_corners(frames, board_spec=spec, max_jitter_px=1.0)
+
+
+def test_smooth_step_clamp_converges_70mm_shift_while_preserving_hard_gate():
+    """验证 25 mm / 6° 平滑限幅可平稳收敛 70.5 mm 移台，同时 80 mm / 15° 硬门控依然 Fail-Closed。"""
+    K, D = _gemini305_intrinsics()
+    spec = FIXTURE_CHARUCO_PRESETS['fixture_left']
+    T_fc = _make_transform([0.0, 0.0, 90.0], [0.025, -0.020, 0.060])
+    T_photo0 = _make_transform([0.0, 0.0, 15.0], [0.22, 0.12, 0.35])
+    T_cb0 = _make_transform([8.0, -5.0, 0.0], [-0.032, -0.032, 0.24])
+    T_base_board0 = T_photo0 @ T_fc @ T_cb0
+    ref_corners = project_board_corners(T_cb0, spec, K, D)
+    ref_pnp = estimate_board_pose(ref_corners, spec, K, D)
+
+    # 1) 70.5 mm + 2.0° 移台：未限幅时首步阻尼 49.4 mm (< 80 mm 硬门控)，限幅后每步 <= 25 mm 并平滑收敛
+    M_70 = _make_transform([0.5, -0.5, 2.0], [0.040, -0.058, 0.005])
+    T_base_board_70 = M_70 @ T_base_board0
+    gate = HomingGateConfig(
+        damping=0.7,
+        mean_error_threshold_px=0.50,
+        max_error_threshold_px=0.80,
+        max_step_translation_m=0.080,
+        max_step_rotation_deg=15.0,
+        step_clamp_translation_m=0.025,
+        step_clamp_rotation_deg=6.0,
+        max_iterations=12,
+    )
+    session = HomingSession(
+        T_base_flange_photo0=T_photo0,
+        T_cam_board_ref=ref_pnp['T_cam_board'],
+        reference_corners_px=ref_corners,
+        T_flange_cam=T_fc,
+        board_spec=spec,
+        gate=gate,
+    )
+    T_curr = T_photo0.copy()
+    clamped_steps = 0
+    max_step_seen_mm = 0.0
+    final_res = None
+    for _ in range(16):
+        T_cb = np.linalg.inv(T_curr @ T_fc) @ T_base_board_70
+        corners = project_board_corners(T_cb, spec, K, D)
+        pnp = estimate_board_pose(corners, spec, K, D)
+        res = session.step(T_curr, corners, pnp['T_cam_board'])
+        if res['action'] == 'move':
+            assert res['step_translation_m'] <= 0.025 + 1e-6
+            assert res['step_rotation_deg'] <= 6.0 + 1e-4
+            max_step_seen_mm = max(max_step_seen_mm, res['step_translation_m'] * 1000.0)
+            if res['step_clamped']:
+                clamped_steps += 1
+            T_curr = res['T_base_flange_next']
+        elif res['action'] == 'hold_verify':
+            continue
+        else:
+            final_res = res
+            break
+
+    assert final_res is not None and final_res['action'] == 'converged'
+    assert clamped_steps >= 2
+    assert max_step_seen_mm <= 25.001
+    assert final_res['iterations'] <= 8
+
+    # 2) 160 mm 异常大跳变（0.7 * 160 = 112 mm > 80 mm）：即使启用 25 mm 平滑限幅也必须先触发硬门控中止
+    T_cb_far = np.linalg.inv(T_photo0 @ T_fc) @ (_make_transform([0.0, 0.0, 0.0], [0.160, 0.0, 0.0]) @ T_base_board0)
+    with pytest.raises(HomingGateError, match='单步归零平移'):
+        compute_damped_flange_step(
+            T_photo0,
+            T_cb_far,
+            ref_pnp['T_cam_board'],
+            T_fc,
+            damping=0.7,
+            max_step_translation_m=0.080,
+            max_step_rotation_deg=15.0,
+            step_clamp_translation_m=0.025,
+            step_clamp_rotation_deg=6.0,
+        )
+
+
+def test_validate_cartesian_geodesic_motion_accepts_line_and_rejects_detours():
+    from arm.assembly_fixture import validate_cartesian_geodesic_motion
+
+    T0 = _make_transform([-100.0, 12.0, -45.0], [0.30, 0.20, 0.45])
+    T1 = _make_transform([-97.0, 14.0, -41.0], [0.32, 0.18, 0.46])
+    omega = so3_log(T0[:3, :3].T @ T1[:3, :3])
+    dp = T1[:3, 3] - T0[:3, 3]
+
+    good = []
+    for alpha in np.linspace(0.0, 1.0, 11):
+        Ti = np.eye(4, dtype=np.float64)
+        Ti[:3, :3] = T0[:3, :3] @ so3_exp(alpha * omega)
+        Ti[:3, 3] = T0[:3, 3] + alpha * dp
+        good.append(Ti)
+
+    res = validate_cartesian_geodesic_motion(good, T0, T1, label='归零测试')
+    assert res['max_lateral_error_m'] < 1e-9
+    assert res['max_orientation_error_deg'] < 1e-4
+    assert res['fk_samples'] == 11
+
+    # 中途横向偏移 5 mm 必须拒绝
+    bad_lat = [m.copy() for m in good]
+    bad_lat[5][:3, 3] += np.array([0.0, 0.0, 0.005])
+    with pytest.raises(ValueError, match='直线与测地姿态插值'):
+        validate_cartesian_geodesic_motion(bad_lat, T0, T1, label='归零测试')
+
+    # 中途姿态偏离测地线 3° 必须拒绝
+    bad_ori = [m.copy() for m in good]
+    bad_ori[5][:3, :3] = bad_ori[5][:3, :3] @ so3_exp([math.radians(3.0), 0.0, 0.0])
+    with pytest.raises(ValueError, match='直线与测地姿态插值'):
+        validate_cartesian_geodesic_motion(bad_ori, T0, T1, label='归零测试')
+
+    # 终点误差超限必须拒绝
+    bad_end = [m.copy() for m in good]
+    bad_end[-1][:3, 3] += np.array([0.003, 0.0, 0.0])
+    with pytest.raises(ValueError, match='终点偏差过大'):
+        validate_cartesian_geodesic_motion(bad_end, T0, T1, label='归零测试')

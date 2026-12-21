@@ -741,3 +741,193 @@ def test_prepare_assembly_retract_and_cartesian_checks_with_ros_msgs():
     assert mts_args.execute is False
     assert mts_args.start_pose == ROOT / 'configs/wire_start_pose.json'
 
+
+def _urdf_fk_tip(urdf_path: Path, q_rad, T_flange_tip):
+    """轻量纯 NumPy Piper X URDF 正解，用于离线碰撞包络回归检验。"""
+    import xml.etree.ElementTree as ET
+    from arm.charuco_homing import so3_exp
+
+    def _rpy_matrix(rpy):
+        rx, ry, rz = rpy
+        return so3_exp([0.0, 0.0, rz]) @ so3_exp([0.0, ry, 0.0]) @ so3_exp([rx, 0.0, 0.0])
+
+    root = ET.fromstring(urdf_path.read_text(encoding='utf-8'))
+    joints = {j.attrib['name']: j for j in root.findall('joint')}
+    T = np.eye(4, dtype=np.float64)
+    for jname, angle in zip(JOINT_NAMES, q_rad):
+        j = joints[jname]
+        orig = j.find('origin')
+        xyz = [float(v) for v in orig.attrib['xyz'].split()]
+        rpy = [float(v) for v in orig.attrib['rpy'].split()]
+        axis = np.array([float(v) for v in j.find('axis').attrib['xyz'].split()], dtype=np.float64)
+        Tj = np.eye(4, dtype=np.float64)
+        Tj[:3, :3] = _rpy_matrix(rpy)
+        Tj[:3, 3] = xyz
+        Tr = np.eye(4, dtype=np.float64)
+        Tr[:3, :3] = so3_exp(axis * float(angle))
+        T = T @ Tj @ Tr
+    return T, T @ T_flange_tip
+
+
+def test_safe_joint_transit_clears_bracket_on_real_piper_x_urdf():
+    """基于真实 Piper X URDF 复现 12/17 事故位姿，验证两段式柱面过渡彻底避开白板与侧方支架。"""
+    from arm.start_pose import plan_safe_joint_transit_waypoint, validate_joint_trajectory_monotonic
+
+    urdf_path = (
+        ROOT.parent
+        / 'agilex_official_ws/src/agx_arm_ros/src/agx_arm_description/agx_arm_urdf/piper_x/urdf/piper_x_description.urdf'
+    )
+    tool_doc = json.loads((ROOT / 'configs/wire_tool_piper_x_135mm_00R6.json').read_text(encoding='utf-8'))
+    T_flange_tip = np.asarray(tool_doc['T_flange_grasp'], dtype=np.float64)
+    start_doc = json.loads((ROOT / 'configs/wire_start_pose.json').read_text(encoding='utf-8'))
+    fixture_doc = json.loads((ROOT / 'configs/assembly_fixtures/fixture_left.json').read_text(encoding='utf-8'))
+
+    q_start = list(start_doc['joint_positions_rad'])
+    q_photo0 = list(fixture_doc['homing_reference']['joint_positions_rad_photo0'])
+    # 12/17 20:26:35 move_to_start_pose 起点实测六轴（来自 homing_step_01 末态）
+    q_step01 = [0.79396773, 1.59713335, -1.80175575, 0.23897048, 0.87922706, 0.46738172]
+
+    T_start, _ = _urdf_fk_tip(urdf_path, q_start, T_flange_tip)
+    T_photo0, _ = _urdf_fk_tip(urdf_path, q_photo0, T_flange_tip)
+    T_step01, _ = _urdf_fk_tip(urdf_path, q_step01, T_flange_tip)
+
+    # 1) homing_step_01 -> return_start 必须生成 retract_then_yaw
+    ret = plan_safe_joint_transit_waypoint(q_step01, q_start, T_curr=T_step01, T_goal=T_start)
+    assert ret is not None and ret['mode'] == 'retract_then_yaw'
+    q_mid_ret = ret['joint_positions_rad']
+    assert q_mid_ret[0] == pytest.approx(q_step01[0])
+    assert q_mid_ret[1:] == pytest.approx(q_start[1:])
+
+    # 检验两段式全轨迹均不进入侧方支架碰撞区（X > 0.34 m 且 Y in [0.10, 0.22] m）
+    for seg_a, seg_b in [(q_step01, q_mid_ret), (q_mid_ret, q_start)]:
+        for alpha in np.linspace(0.0, 1.0, 21):
+            q = (1.0 - alpha) * np.array(seg_a) + alpha * np.array(seg_b)
+            _, T_tip = _urdf_fk_tip(urdf_path, q, T_flange_tip)
+            x_tip, y_tip = float(T_tip[0, 3]), float(T_tip[1, 3])
+            if 0.10 <= y_tip <= 0.22:
+                assert x_tip < 0.32, f'退回轨迹在支架方位 Y={y_tip:.3f}m 处前探过深 X={x_tip:.3f}m'
+
+    # 2) return_start -> photo0 必须生成 yaw_then_extend，且全轨迹避开支架碰撞区
+    app = plan_safe_joint_transit_waypoint(q_start, q_photo0, T_curr=T_start, T_goal=T_photo0)
+    assert app is not None and app['mode'] == 'yaw_then_extend'
+    q_mid_app = app['joint_positions_rad']
+    assert q_mid_app[0] == pytest.approx(q_photo0[0])
+    assert q_mid_app[1:] == pytest.approx(q_start[1:])
+    for seg_a, seg_b in [(q_start, q_mid_app), (q_mid_app, q_photo0)]:
+        for alpha in np.linspace(0.0, 1.0, 21):
+            q = (1.0 - alpha) * np.array(seg_a) + alpha * np.array(seg_b)
+            _, T_tip = _urdf_fk_tip(urdf_path, q, T_flange_tip)
+            x_tip, y_tip = float(T_tip[0, 3]), float(T_tip[1, 3])
+            if 0.10 <= y_tip <= 0.22:
+                assert x_tip < 0.32, f'接近拍照位轨迹在支架方位 Y={y_tip:.3f}m 处前探过深 X={x_tip:.3f}m'
+
+    # 3) photo0 -> homing_step_01 小幅微调（ΔJ1 < 20°）不需要两段过渡
+    assert plan_safe_joint_transit_waypoint(q_photo0, q_step01, T_curr=T_photo0, T_goal=T_step01) is None
+
+    # 4) 单调防绕路守卫必须拦截 12/17 OMPL J4 反向甩臂（+13.7° -> -4.9° -> +47.7°）
+    detour_pts = [
+        q_step01,
+        [0.0, 1.1, -1.2, math.radians(-4.9), 0.1, -0.4],
+        q_start,
+    ]
+    with pytest.raises(ValueError, match='防绕路保护'):
+        validate_joint_trajectory_monotonic(JOINT_NAMES, detour_pts, q_start, label='return_start')
+    mono_pts = [(1.0 - a) * np.array(q_step01) + a * np.array(q_mid_ret) for a in np.linspace(0.0, 1.0, 5)]
+    ok_res = validate_joint_trajectory_monotonic(JOINT_NAMES, mono_pts, q_mid_ret, label='return_start_retract')
+    assert ok_res['max_detour_deg'] < 1e-6
+
+
+@pytest.mark.parametrize('execute', [False, True])
+def test_move_to_start_pose_triggers_two_stage_safe_retract_from_extended_pose(tmp_path, execute):
+    """验证从外伸拍照/归零位调用 move_to_start_pose 时先执行 return_start_retract 再执行 return_start。"""
+    start_path = ROOT / 'configs/wire_start_pose.json'
+    report_path = tmp_path / 'safe_retract_report.json'
+    mod = _extract_functions(
+        ROOT / 'scripts/move_to_start_pose.py',
+        {'build_start_pose_spec', 'run_start_pose_sequence', 'main'},
+    )
+    args = SimpleNamespace(
+        start_pose=start_path,
+        base_frame='base_link',
+        tip_link='tcp_link',
+        expected_parent_frame='link6',
+        joints=list(JOINT_NAMES),
+        execute=execute,
+        report=report_path,
+    )
+    q_step01 = [0.79396773, 1.59713335, -1.80175575, 0.23897048, 0.87922706, 0.46738172]
+    calls = []
+
+    class ExtendedFakeStartNode:
+        def __init__(self, a, s):
+            self._motion_audit = MotionAudit()
+            self._joint_positions = dict(zip(JOINT_NAMES, q_step01))
+
+        def wait_ready(self, ex):
+            pass
+
+        def _require_parent_tip_identity(self):
+            return {'ok': True}
+
+        def _require_safe_diagnostics(self):
+            calls.append(('diagnostics',))
+
+        def require_control_gate_ready(self):
+            return {'ready': True}
+
+        def _assembly_fk(self, names, pos):
+            T = np.eye(4, dtype=np.float64)
+            # 伸展态放 X=0.36, Y=0.21；收拢过渡态放 X=0.14, Y=0.09
+            if pos[1] > 1.0:
+                T[:3, 3] = [0.36, 0.21, 0.49]
+            else:
+                T[:3, 3] = [0.14, 0.09, 0.29]
+            return T
+
+        def validate_start_pose_goal(self, stage):
+            calls.append(('validate_runtime', stage['name']))
+            return {'position_error_m': 0.0, 'orientation_error_rad': 0.0}
+
+        def plan_or_execute(self, name, stage, plan_only, start_positions=None, start_is_diff=True):
+            calls.append(('plan_or_execute', name, plan_only, start_positions is not None, start_is_diff))
+            return {
+                'name': name,
+                'ok': True,
+                'plan_only': plan_only,
+                'final_joint_positions': list(stage['joint_positions_rad']),
+            }
+
+        def wait_start_pose_arrival(self, stage):
+            calls.append(('arrival', stage['name']))
+            return {'stable_duration_s': 0.5}
+
+        def destroy_node(self):
+            pass
+
+    saved = []
+    scope = {
+        'parser': lambda: SimpleNamespace(parse_args=lambda: args),
+        'load_start_pose': load_start_pose,
+        'SignalHandlerOptions': SimpleNamespace(SIGTERM=2),
+        'rclpy': SimpleNamespace(init=lambda **kw: None, try_shutdown=lambda: None),
+        'WireMoveGroup': ExtendedFakeStartNode,
+        'ROOT': ROOT,
+        'math': math,
+        'sys': sys,
+        'datetime': datetime,
+        'write_json_exclusive': lambda path, report: saved.append(deepcopy(report)) or path,
+    }
+    exec(compile(mod, '<offline move_to_start_safe>', 'exec'), scope)
+    assert scope['main']() == 0
+    rep = saved[0]
+    assert rep['feedback_checks']['safe_transit']['mode'] == 'retract_then_yaw'
+    motion_names = [m['name'] for m in rep['motion_results']]
+    assert motion_names == ['return_start_retract', 'return_start']
+    if execute:
+        assert ('arrival', 'return_start_retract') in calls
+        assert ('arrival', 'return_start') in calls
+        assert rep['motion_commands_attempted'] == ['return_start_retract', 'return_start']
+    else:
+        # plan_only 模式中第二段必须显式串联第一段末点（start_is_diff=False）
+        assert ('plan_or_execute', 'return_start', True, True, False) in calls
+

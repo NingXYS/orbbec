@@ -13,6 +13,7 @@ BINDING="${ROOT}/configs/wire_handeye_00R6.json"
 YOLO_SOCK="${ORBBEC_YOLO_DAEMON_SOCK:-/tmp/orbbec_yolo_daemon.sock}"
 CAM_SOCK="${ORBBEC_CAMERA_DAEMON_SOCK:-/tmp/orbbec_gemini305_daemon.sock}"
 CAN_SOCK="${ORBBEC_CAN_DAEMON_SOCK:-/tmp/orbbec_can_feedback_daemon.sock}"
+MOVEIT_SOCK="${ORBBEC_MOVEIT_DAEMON_SOCK:-/tmp/orbbec_moveit_daemon.sock}"
 
 read_binding_meta() {
   "${CONDA_PY}" - "${BINDING}" <<'PY'
@@ -103,6 +104,7 @@ case "${cmd}" in
   start)
     start_one "yolo_daemon" "${YOLO_SOCK}" \
       env PYTHONPATH="${ROOT}" PYTHONNOUSERSITE=1 \
+      OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
       LD_LIBRARY_PATH="${ROOT}/.conda/lib/python3.10/site-packages/torch/lib:${LD_LIBRARY_PATH:-}" \
       "${CONDA_PY}" "${ROOT}/segmentation/yolo_daemon.py" \
       --config "${ROOT}/configs/gemini305_yolo_seg.yaml" --socket "${YOLO_SOCK}"
@@ -126,6 +128,13 @@ case "${cmd}" in
       echo "[can_feedback_daemon] 跳过（${CHANNEL} 未启用或缺少 ${ROBOT_PY}）"
     fi
 
+    if [[ -f /opt/ros/humble/setup.bash && -f "${ROOT}/scripts/run_moveit_daemon.sh" ]]; then
+      start_one "moveit_daemon" "${MOVEIT_SOCK}" \
+        bash "${ROOT}/scripts/run_moveit_daemon.sh" --socket "${MOVEIT_SOCK}"
+    else
+      echo "[moveit_daemon] 跳过（未检测到 /opt/ros/humble/setup.bash）"
+    fi
+
     echo "等待守护进程就绪..."
     for _ in $(seq 1 60); do
       if sock_healthy "${YOLO_SOCK}"; then
@@ -139,13 +148,14 @@ case "${cmd}" in
     stop_one "yolo_daemon" "${YOLO_SOCK}"
     stop_one "camera_daemon" "${CAM_SOCK}"
     stop_one "can_feedback_daemon" "${CAN_SOCK}"
+    stop_one "moveit_daemon" "${MOVEIT_SOCK}"
     ;;
   restart)
     "${0}" stop
     "${0}" start
     ;;
   status)
-    for pair in "yolo_daemon:${YOLO_SOCK}" "camera_daemon:${CAM_SOCK}" "can_feedback_daemon:${CAN_SOCK}"; do
+    for pair in "yolo_daemon:${YOLO_SOCK}" "camera_daemon:${CAM_SOCK}" "can_feedback_daemon:${CAN_SOCK}" "moveit_daemon:${MOVEIT_SOCK}"; do
       name="${pair%%:*}"
       sock="${pair#*:}"
       if sock_healthy "${sock}"; then

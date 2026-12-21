@@ -360,6 +360,113 @@ def validate_tool_axis_rotation(
     }
 
 
+def validate_cartesian_geodesic_motion(
+    transforms: Sequence[np.ndarray],
+    start_T: np.ndarray,
+    target_T: np.ndarray,
+    *,
+    max_lateral_error_m: float = 0.002,
+    max_orientation_error_deg: float = 1.0,
+    max_endpoint_pos_error_m: float = 0.001,
+    max_endpoint_ori_error_deg: float = 0.25,
+    monotonicity_tol_m: float = 0.0005,
+    monotonicity_tol_deg: float = 0.25,
+    label: str = '笛卡尔直线',
+) -> Dict[str, Any]:
+    """对任意起终点的笛卡尔直线 + SO(3) 测地插值轨迹做逐点 FK 复核，拒绝绕路/扭转/倒退。"""
+    T0 = rigid_transform(start_T, f'{label}起点位姿')
+    T1 = rigid_transform(target_T, f'{label}终点位姿')
+    matrices = [rigid_transform(t, f'{label}轨迹点') for t in transforms]
+    if len(matrices) < 2:
+        raise ValueError(f'{label}轨迹点不足（至少 2 点）')
+
+    start_pos_err = float(np.linalg.norm(matrices[0][:3, 3] - T0[:3, 3]))
+    start_ori_err = rotation_angle_rad(matrices[0][:3, :3], T0[:3, :3])
+    end_pos_err = float(np.linalg.norm(matrices[-1][:3, 3] - T1[:3, 3]))
+    end_ori_err = rotation_angle_rad(matrices[-1][:3, :3], T1[:3, :3])
+    if (
+        start_pos_err > float(max_endpoint_pos_error_m)
+        or start_ori_err > math.radians(float(max_endpoint_ori_error_deg))
+    ):
+        raise ValueError(
+            f'{label}起点偏差过大：pos={start_pos_err * 1000:.3f}mm, ori={math.degrees(start_ori_err):.3f}deg'
+        )
+    if (
+        end_pos_err > float(max_endpoint_pos_error_m)
+        or end_ori_err > math.radians(float(max_endpoint_ori_error_deg))
+    ):
+        raise ValueError(
+            f'{label}终点偏差过大：pos={end_pos_err * 1000:.3f}mm, ori={math.degrees(end_ori_err):.3f}deg'
+        )
+
+    p0, R0 = T0[:3, 3], T0[:3, :3]
+    p1, R1 = T1[:3, 3], T1[:3, :3]
+    dp = p1 - p0
+    total_dist_m = float(np.linalg.norm(dp))
+    u_dir = (dp / total_dist_m) if total_dist_m > 1e-6 else None
+
+    omega_total = so3_log(R0.T @ R1)
+    total_rot_rad = float(np.linalg.norm(omega_total))
+
+    s_pos_list: List[float] = []
+    rot_prog_rad_list: List[float] = []
+    max_lat_err = 0.0
+    max_ori_err = 0.0
+
+    for mat in matrices:
+        p = mat[:3, 3]
+        R = mat[:3, :3]
+        if u_dir is not None:
+            s_pos = float(np.dot(p - p0, u_dir))
+            s_clamped = min(max(s_pos, 0.0), total_dist_m)
+            lat_err = float(np.linalg.norm(p - (p0 + s_clamped * u_dir)))
+        else:
+            s_pos = 0.0
+            lat_err = float(np.linalg.norm(p - p0))
+        s_pos_list.append(s_pos)
+        max_lat_err = max(max_lat_err, lat_err)
+
+        if total_rot_rad > 1e-6:
+            omega_cur = so3_log(R0.T @ R)
+            t_rot = float(np.dot(omega_cur, omega_total) / (total_rot_rad * total_rot_rad))
+            t_rot_clamped = min(max(t_rot, 0.0), 1.0)
+            R_exp = R0 @ so3_exp(t_rot_clamped * omega_total)
+            ori_err = rotation_angle_rad(R, R_exp)
+            rot_prog_rad_list.append(t_rot * total_rot_rad)
+        else:
+            ori_err = rotation_angle_rad(R, R0)
+            rot_prog_rad_list.append(0.0)
+        max_ori_err = max(max_ori_err, ori_err)
+
+    min_pos_step_m = float(np.min(np.diff(s_pos_list))) if u_dir is not None else 0.0
+    min_rot_step_rad = float(np.min(np.diff(rot_prog_rad_list))) if total_rot_rad > 1e-6 else 0.0
+
+    if (
+        max_lat_err > float(max_lateral_error_m)
+        or max_ori_err > math.radians(float(max_orientation_error_deg))
+        or min_pos_step_m < -float(monotonicity_tol_m)
+        or min_rot_step_rad < -math.radians(float(monotonicity_tol_deg))
+    ):
+        raise ValueError(
+            f'{label}未满足直线与测地姿态插值约束：'
+            f'lateral={max_lat_err * 1000:.3f}mm, orient={math.degrees(max_ori_err):.3f}deg, '
+            f'min_pos_step={min_pos_step_m * 1000:.3f}mm, min_rot_step={math.degrees(min_rot_step_rad):.3f}deg'
+        )
+
+    return {
+        'translation_m': total_dist_m,
+        'rotation_rad': total_rot_rad,
+        'rotation_deg': math.degrees(total_rot_rad),
+        'max_lateral_error_m': max_lat_err,
+        'max_orientation_error_rad': max_ori_err,
+        'max_orientation_error_deg': math.degrees(max_ori_err),
+        'start_position_error_m': start_pos_err,
+        'end_position_error_m': end_pos_err,
+        'end_orientation_error_deg': math.degrees(end_ori_err),
+        'fk_samples': len(matrices),
+    }
+
+
 def validate_anchor_ik_solution(
     q_solved: Sequence[float],
     seed_joint_positions_rad: Sequence[float],
@@ -417,6 +524,130 @@ def validate_anchor_ik_solution(
         result['position_error_m'] = pos_err
         result['orientation_error_rad'] = ori_err
     return result
+
+
+def plan_safe_joint_transit_waypoint(
+    q_curr: Sequence[float],
+    q_goal: Sequence[float],
+    *,
+    T_curr: Optional[np.ndarray] = None,
+    T_goal: Optional[np.ndarray] = None,
+    min_j1_sweep_rad: float = math.radians(20.0),
+    min_arm_delta_rad: float = math.radians(15.0),
+    radial_margin_m: float = 0.08,
+    forward_x_threshold_m: float = 0.24,
+) -> Optional[Dict[str, Any]]:
+    """在伸展位与收拢位之间大角度跨越 J1 时，生成两段式柱面安全过渡点，避免横扫白板/支架。
+
+    策略（无硬编码魔数，仅复用起终点的合法关节角）：
+    - 退回（当前比目标明显外伸，如拍照位/视觉归零位 -> 开始位）：
+      先锁定 J1、收拢 J2..J6 至目标收拢构型（立即向 -X 远离白板并避开支架），再单轴旋转 J1。
+    - 接近（目标比当前明显外伸，如开始位 -> 拍照位）：
+      先保持 J2..J6 收拢状态将 J1 转至目标方位角（远离白板与支架），再原地展开 J2..J6。
+    - 小幅移动或两端均已收拢：返回 None，直接单段确定性 Pilz PTP。
+    """
+    q0 = np.asarray(q_curr, dtype=np.float64)
+    q1 = np.asarray(q_goal, dtype=np.float64)
+    if q0.shape != (6,) or q1.shape != (6,) or not (np.isfinite(q0).all() and np.isfinite(q1).all()):
+        raise ValueError('安全过渡规划需要有限六轴弧度向量')
+
+    d_j1 = abs(float(q1[0] - q0[0]))
+    d_arm = max(abs(float(q1[1] - q0[1])), abs(float(q1[2] - q0[2])))
+    if d_j1 < float(min_j1_sweep_rad) or d_arm < float(min_arm_delta_rad):
+        return None
+
+    t0 = np.asarray(T_curr, dtype=np.float64) if T_curr is not None else None
+    t1 = np.asarray(T_goal, dtype=np.float64) if T_goal is not None else None
+
+    retract_needed = False
+    approach_needed = False
+    if t0 is not None and t1 is not None and t0.shape == (4, 4) and t1.shape == (4, 4):
+        r0 = math.hypot(float(t0[0, 3]), float(t0[1, 3]))
+        r1 = math.hypot(float(t1[0, 3]), float(t1[1, 3]))
+        x0 = float(t0[0, 3])
+        x1 = float(t1[0, 3])
+        if r0 > r1 + float(radial_margin_m) or (x0 > float(forward_x_threshold_m) and r0 > r1 + 0.04):
+            retract_needed = True
+        elif r1 > r0 + float(radial_margin_m) or (x1 > float(forward_x_threshold_m) and r1 > r0 + 0.04):
+            approach_needed = True
+    else:
+        if float(q0[1] - q1[1]) > 0.25:
+            retract_needed = True
+        elif float(q1[1] - q0[1]) > 0.25:
+            approach_needed = True
+
+    if retract_needed:
+        return {
+            'mode': 'retract_then_yaw',
+            'joint_positions_rad': [float(q0[0]), *[float(v) for v in q1[1:6]]],
+            'j1_sweep_deg': math.degrees(d_j1),
+            'arm_delta_deg': math.degrees(d_arm),
+        }
+    if approach_needed:
+        return {
+            'mode': 'yaw_then_extend',
+            'joint_positions_rad': [float(q1[0]), *[float(v) for v in q0[1:6]]],
+            'j1_sweep_deg': math.degrees(d_j1),
+            'arm_delta_deg': math.degrees(d_arm),
+        }
+    return None
+
+
+def validate_joint_trajectory_monotonic(
+    joint_names: Sequence[str],
+    points_positions: Sequence[Sequence[float]],
+    goal_positions: Optional[Sequence[float]] = None,
+    *,
+    expected_names: Sequence[str] = JOINT_NAMES,
+    max_detour_rad: float = 0.05,
+    max_goal_error_rad: float = 0.02,
+    label: str = '关节轨迹',
+) -> Dict[str, Any]:
+    """校验关节规划轨迹在起终点区间内近似单调，拒绝 OMPL/异常规划产生的大幅绕路甩臂。"""
+    names = list(joint_names)
+    expected = list(expected_names)
+    if set(names) != set(expected) or len(names) != len(expected):
+        raise ValueError(f'{label}关节名称不完整：{names}')
+    if not points_positions:
+        raise ValueError(f'{label}轨迹点为空')
+    order = [names.index(n) for n in expected]
+    pts = np.asarray([[float(row[idx]) for idx in order] for row in points_positions], dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != len(expected) or not np.isfinite(pts).all():
+        raise ValueError(f'{label}包含无效关节数值')
+
+    start = pts[0]
+    end = pts[-1]
+    tol = float(max_detour_rad)
+    max_excursion = 0.0
+    for j, jname in enumerate(expected):
+        lo = min(float(start[j]), float(end[j]))
+        hi = max(float(start[j]), float(end[j]))
+        under = lo - float(np.min(pts[:, j]))
+        over = float(np.max(pts[:, j])) - hi
+        excursion = max(0.0, under, over)
+        max_excursion = max(max_excursion, excursion)
+        if excursion > tol:
+            raise ValueError(
+                f'{label}触发防绕路保护：{jname} 偏离起终点区间 '
+                f'{math.degrees(excursion):.2f}° 超过上限 {math.degrees(tol):.2f}°'
+            )
+
+    if goal_positions is not None:
+        goal = np.asarray(goal_positions, dtype=np.float64)
+        if goal.shape != (len(expected),) or not np.isfinite(goal).all():
+            raise ValueError(f'{label}目标关节向量无效')
+        goal_err = float(np.max(np.abs(end - goal)))
+        if goal_err > float(max_goal_error_rad):
+            raise ValueError(
+                f'{label}末点与目标关节偏差过大：{math.degrees(goal_err):.2f}° '
+                f'(>{math.degrees(float(max_goal_error_rad)):.2f}°)'
+            )
+
+    return {
+        'points': int(len(pts)),
+        'max_detour_rad': max_excursion,
+        'max_detour_deg': math.degrees(max_excursion),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1044,10 +1275,13 @@ __all__ = [
     'interpolate_linear_slots',
     'load_assembly_fixture',
     'load_fixture_slot_stage',
+    'plan_safe_joint_transit_waypoint',
     'tool_axis_rotation_matrix',
     'update_fixture_homing_atomic',
     'update_fixture_slot_fine_offset_atomic',
     'validate_anchor_ik_solution',
+    'validate_cartesian_geodesic_motion',
+    'validate_joint_trajectory_monotonic',
     'validate_latest_homing',
     'validate_tool_axis_approach',
     'validate_tool_axis_rotation',

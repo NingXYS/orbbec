@@ -850,7 +850,7 @@ def _synth_tilted_bracket_scene(w=1280, h=800, *, wire_height_m=0.029, wire_drop
 def test_gemini305_yolo_seg_yaml_plane_fused_18mm_config():
     cfg = load_config(ROOT / "configs/gemini305_yolo_seg.yaml")
     assert cfg.get_path("wire.grasp_policy.offset_mm") == 18
-    assert cfg.get_path("wire.grasp_policy.along_wire_compensation_mm") == pytest.approx(-6.5)
+    assert cfg.get_path("wire.grasp_policy.along_wire_compensation_mm") == pytest.approx(0.0)
     assert cfg.get_path("wire.grasp_policy.gripper_width_along_wire_mm") == pytest.approx(25.0)
     assert cfg.get_path("wire.grasp_policy.tip_below_wire_mm") == pytest.approx(6.0)
     strat = normalize_depth_strategy(cfg)
@@ -994,13 +994,13 @@ def test_end_to_end_tilted_plate_18mm_scheme_b_and_execution_gates(tmp_path, mon
     assert plan["coordinate_verification"]["localization_strategy"] == "plane_fused_height"
     assert plan["readiness_blockers"] == []
     assert abs(plan["center_height_over_board_m"] - 0.028) < 0.0005
-    assert plan["along_wire_compensation_mm"] == pytest.approx(-6.5)
-    assert plan["effective_offset_mm"] == pytest.approx(11.5)
-    assert plan["selection_v2"]["offset_m"] == pytest.approx(0.0115)
+    assert plan.get("along_wire_compensation_mm", 0.0) == pytest.approx(0.0)
+    assert "effective_offset_mm" not in plan
+    assert plan["selection_v2"]["offset_m"] == pytest.approx(0.018)
     assert plan["selection_v2"]["occupancy_along_wire_m"] == pytest.approx(0.025)
-    assert plan["selection_v2"]["near_nominal_m"] == pytest.approx(-0.001)
-    assert plan["selection_v2"]["far_nominal_m"] == pytest.approx(0.024)
-    assert data["grasp_policy"]["along_wire_compensation_mm"] == pytest.approx(-6.5)
+    assert plan["selection_v2"]["near_nominal_m"] == pytest.approx(0.0055)
+    assert plan["selection_v2"]["far_nominal_m"] == pytest.approx(0.0305)
+    assert data["grasp_policy"].get("along_wire_compensation_mm", 0.0) == pytest.approx(0.0)
     assert data["grasp_policy"]["gripper_width_along_wire_mm"] == pytest.approx(25.0)
     assert data["grasp_policy"]["tip_below_wire_mm"] == pytest.approx(6.0)
 
@@ -1031,5 +1031,5 @@ def test_end_to_end_tilted_plate_18mm_scheme_b_and_execution_gates(tmp_path, mon
     assert build_motion_spec(tampered_w, chosen, binding_file=binding_path)["execution_allowed"] is False
 
     tampered_c = deepcopy(data)
-    tampered_c["grasp_policy"]["along_wire_compensation_mm"] = 0.0
+    tampered_c["grasp_policy"]["along_wire_compensation_mm"] = -2.0
     assert build_motion_spec(tampered_c, chosen, binding_file=binding_path)["execution_allowed"] is False

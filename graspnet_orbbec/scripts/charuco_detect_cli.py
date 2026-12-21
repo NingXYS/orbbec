@@ -250,6 +250,7 @@ def analyze_charuco_images(
         last_reason = detections[-1]['reason'] or '角点检测不足'
         return {
             'ok': False,
+            'jitter_exceeded': False,
             'reason': (
                 f'有效检出帧数不足：{len(valid_detections)}/{len(image_paths)} '
                 f'（需至少 {min_valid_frames} 帧；最近原因：{last_reason}）'
@@ -272,19 +273,10 @@ def analyze_charuco_images(
             board_spec=norm_spec,
             min_frames=min_valid_frames,
             min_corners=min_corners,
-            max_jitter_px=max_jitter_px,
+            max_jitter_px=None,
         )
         corners_px = agg['reference_corners_px']
         max_jitter = float(agg['max_jitter_px'])
-
-    pnp = estimate_board_pose(
-        corners_px,
-        norm_spec,
-        camera_matrix,
-        dist_coeffs,
-        min_corners=min_corners,
-        max_reproj_rms_px=max_reproj_rms_px,
-    )
 
     if save_annotated_path is not None and last_bgr is not None:
         vis = last_bgr.copy()
@@ -298,8 +290,34 @@ def analyze_charuco_images(
         save_annotated_path.parent.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(save_annotated_path), vis)
 
+    if max_jitter_px is not None and max_jitter > float(max_jitter_px):
+        return {
+            'ok': False,
+            'jitter_exceeded': True,
+            'reason': f'多帧静止角点最大抖动 {max_jitter:.3f} px 超过阈值 {float(max_jitter_px):.2f} px',
+            'frame_count': len(image_paths),
+            'valid_frame_count': len(valid_detections),
+            'corners_px': corners_px,
+            'corner_count': len(corners_px),
+            'max_jitter_px': max_jitter,
+            'rejected_foreign_marker_ids': sorted(all_foreign_ids),
+            'T_cam_board': None,
+            'per_frame': detections,
+            'annotated_image': str(save_annotated_path) if save_annotated_path is not None else None,
+        }
+
+    pnp = estimate_board_pose(
+        corners_px,
+        norm_spec,
+        camera_matrix,
+        dist_coeffs,
+        min_corners=min_corners,
+        max_reproj_rms_px=max_reproj_rms_px,
+    )
+
     return {
         'ok': True,
+        'jitter_exceeded': False,
         'reason': None,
         'frame_count': len(image_paths),
         'valid_frame_count': len(valid_detections),
